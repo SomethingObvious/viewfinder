@@ -921,21 +921,21 @@ impl eframe::App for App {
         }
         self.want_preview(on_screen(frame) && !self.cloaked);
         self.follow_prefs(ctx, frame);
-    }
-
-    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        let quits = lock(&self.hub.general).close == Close::Quit;
-        if ctx.input(|i| i.viewport().close_requested())
-            && !quits
-            && !self.quitting.load(Ordering::Relaxed)
-        {
+        // Here and not in `ui`, which eframe skips while the window is minimized, so closing
+        // it from the taskbar then would quit.
+        if self.hides_on_close(ctx) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             self.hub.preview_wanted.store(false, Ordering::Relaxed);
             self.texture = None;
             self.still = None;
             self.image = Arc::default();
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if self.hides_on_close(&ctx) {
             return;
         }
         let shown = on_screen(frame) && !self.cloaked;
@@ -951,6 +951,12 @@ impl eframe::App for App {
 }
 
 impl App {
+    fn hides_on_close(&self, ctx: &Context) -> bool {
+        ctx.input(|i| i.viewport().close_requested())
+            && lock(&self.hub.general).close != Close::Quit
+            && !self.quitting.load(Ordering::Relaxed)
+    }
+
     fn want_preview(&self, on: bool) {
         self.hub.preview_wanted.store(on, Ordering::Relaxed);
         if on {
