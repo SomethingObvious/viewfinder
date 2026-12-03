@@ -66,6 +66,8 @@ pub(crate) struct App {
     hub: Arc<Hub>,
     commands: Sender<Command>,
     quitting: Arc<AtomicBool>,
+    /// Set by `logic` when it hid the window this pass, so `ui` draws nothing.
+    hid: bool,
     texture: Option<TextureHandle>,
     still: Option<TextureHandle>,
     still_asked: f64,
@@ -140,6 +142,7 @@ impl App {
             hub,
             commands,
             quitting,
+            hid: false,
             texture: None,
             still: None,
             still_asked: f64::NEG_INFINITY,
@@ -923,19 +926,29 @@ impl eframe::App for App {
         self.follow_prefs(ctx, frame);
         // Here and not in `ui`, which eframe skips while the window is minimized, so closing
         // it from the taskbar then would quit.
-        if self.hides_on_close(ctx) {
+        self.hid = ctx.input(|i| i.viewport().close_requested())
+            && lock(&self.hub.general).close != Close::Quit
+            && !self.quitting.load(Ordering::Relaxed);
+        if self.hid {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            // winit only learns of a minimize from SC_MINIMIZE, and hiding a window it thinks
+            // is restored drops WS_MINIMIZE, which makes the minimized spot at -32000 its
+            // normal place. Opening it from the tray then puts it off screen.
+            if ctx.input(|i| i.viewport().minimized == Some(true)) {
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+            }
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             self.hub.preview_wanted.store(false, Ordering::Relaxed);
             self.texture = None;
             self.still = None;
             self.image = Arc::default();
+            self.still_image = Arc::default();
         }
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if self.hides_on_close(&ctx) {
+        if self.hid {
             return;
         }
         let shown = on_screen(frame) && !self.cloaked;
@@ -951,12 +964,6 @@ impl eframe::App for App {
 }
 
 impl App {
-    fn hides_on_close(&self, ctx: &Context) -> bool {
-        ctx.input(|i| i.viewport().close_requested())
-            && lock(&self.hub.general).close != Close::Quit
-            && !self.quitting.load(Ordering::Relaxed)
-    }
-
     fn want_preview(&self, on: bool) {
         self.hub.preview_wanted.store(on, Ordering::Relaxed);
         if on {
