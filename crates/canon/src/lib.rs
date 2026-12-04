@@ -577,8 +577,20 @@ impl Camera {
         first
     }
 
+    /// Keeps an open body from going to sleep and reads what it has said since.
+    /// # Errors
+    /// When the camera is gone or the read fails.
+    pub fn stay_awake(&mut self) -> Result<()> {
+        if self.last_ping.elapsed() < KEEP_ALIVE {
+            return Ok(());
+        }
+        self.keep_alive()?;
+        self.drain()
+    }
+
     /// Whether the body says its live view is on or still sending to the PC.
-    fn evf_on(&self) -> bool {
+    #[must_use]
+    pub fn evf_on(&self) -> bool {
         self.get(Prop::EvfMode).is_some_and(|m| m != 0)
             || self.get(Prop::EvfOutput).is_some_and(|o| o & EVF_PC != 0)
     }
