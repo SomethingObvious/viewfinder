@@ -96,6 +96,15 @@ Set-ItemProperty $owner -Name User -Value $sid
 
 if ($signedIn) { Set-ItemProperty $run -Name Viewfinder -Value "`"$exe`" --background" }
 
+# Windows suspends a camera's USB link once nothing has used it for a while, and a T3 drops off
+# the bus then and sometimes locks up until its battery comes out. This is the Power Management
+# box in Device Manager, kept per USB port, so a camera never plugged in here isn't covered yet.
+Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum\USB' |
+    Where-Object PSChildName -like 'VID_04A9&PID_*' |
+    Get-ChildItem |
+    Where-Object { (Get-ItemProperty $_.PSPath).Service -eq 'WUDFWpdMtp' } |
+    ForEach-Object { Set-ItemProperty (Join-Path $_.PSPath 'Device Parameters') -Name DeviceIdleEnabled -Value 0 -Type DWord }
+
 $shell = New-Object -ComObject WScript.Shell
 foreach ($path in $shortcuts) {
     $link = $shell.CreateShortcut($path)
