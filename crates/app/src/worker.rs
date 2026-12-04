@@ -468,7 +468,7 @@ impl CameraThread<'_> {
         }
         let wanted = !self.hub.hidden() && self.last_watched.is_some_and(|t| t.elapsed() < LINGER);
         if !wanted {
-            if self.reclose.is_some_and(|t| t.elapsed() >= RECLOSE) {
+            if self.camera.is_none() && self.reclose.is_some_and(|t| t.elapsed() >= RECLOSE) {
                 self.reclose = None;
                 log("opening the camera again to finish closing it");
                 self.open();
@@ -489,14 +489,7 @@ impl CameraThread<'_> {
                     s.problem = closed.err().map(|e| e.to_string());
                 });
             }
-            if let Some(cam) = self.camera.take() {
-                let closed = self.close(cam);
-                self.hub.update(|s| {
-                    s.live = false;
-                    s.fps = 0.0;
-                    s.problem = closed.err().map(|e| e.to_string());
-                });
-            }
+            self.idle();
             drain(self.commands, Duration::from_millis(250));
             return;
         }
@@ -514,6 +507,44 @@ impl CameraThread<'_> {
         let mut stalled = false;
         let result = self.pass(&mut stalled);
         self.settle(result, stalled);
+    }
+
+    /// Between calls the body stays open and awake with live view off. A T3 that puts itself
+    /// to sleep while Windows holds its session sometimes locks up until the battery comes out.
+    fn idle(&mut self) {
+        let Some(cam) = self.camera.as_mut() else {
+            return;
+        };
+        let was_live = lock(&self.hub.status).live;
+        let mut result = cam.stay_awake();
+        if result.is_ok() && cam.evf_on() {
+            result = cam.stop_live_view();
+        }
+        let gone = match &result {
+            Err(canon::Error::Disconnected) => true,
+            Err(_) => !canon::present(),
+            Ok(()) => false,
+        };
+        if gone {
+            self.camera = None;
+            self.hub.update(|s| {
+                s.camera = None;
+                s.live = false;
+                s.fps = 0.0;
+                s.problem = Some(ASLEEP.into());
+            });
+        } else if was_live || result.is_err() {
+            if let Err(e) = &result
+                && was_live
+            {
+                log(&format!("the camera didn't leave live view: {e}"));
+            }
+            self.hub.update(|s| {
+                s.live = false;
+                s.fps = 0.0;
+                s.problem = result.err().map(|e| e.to_string());
+            });
+        }
     }
 
     fn close(&mut self, cam: Camera) -> Result<(), canon::Error> {
