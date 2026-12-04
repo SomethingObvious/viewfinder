@@ -569,6 +569,21 @@ impl Camera {
             return Err(Error::Disconnected);
         }
         // Every step runs even when one fails, so a busy body still gets its own settings back.
+        let mut first = self.evf_off();
+        if first != Err(Error::Disconnected) {
+            let put = self.put_back();
+            keep_first(&mut first, put);
+        }
+        first
+    }
+
+    /// Whether the body says its live view is on or still sending to the PC.
+    fn evf_on(&self) -> bool {
+        self.get(Prop::EvfMode).is_some_and(|m| m != 0)
+            || self.get(Prop::EvfOutput).is_some_and(|o| o & EVF_PC != 0)
+    }
+
+    fn evf_off(&mut self) -> Result<()> {
         let mut first = Ok(());
         if self.get(Prop::EvfOutput).is_some_and(|o| o & EVF_PC != 0) {
             let put = self.write_prop(Prop::EvfOutput, self.evf_rest);
@@ -576,10 +591,6 @@ impl Camera {
         }
         if first != Err(Error::Disconnected) && self.get(Prop::EvfMode).is_some_and(|m| m != 0) {
             let put = self.write_prop(Prop::EvfMode, 0);
-            keep_first(&mut first, put);
-        }
-        if first != Err(Error::Disconnected) {
-            let put = self.put_back();
             keep_first(&mut first, put);
         }
         first
@@ -659,6 +670,12 @@ impl Camera {
             first = first.and(drained);
         }
         // A body still busy from leaving live view usually takes the write once it's drained.
+        // Live view left on keeps the sensor running with nothing to stop it, and that includes
+        // a body found that way at open after a crash.
+        if first != Err(Error::Disconnected) && self.evf_on() {
+            let again = self.evf_off();
+            keep_first(&mut first, again);
+        }
         if first != Err(Error::Disconnected) && (self.alo_rest.is_some() || self.wb_rest.is_some())
         {
             let again = self.put_back();

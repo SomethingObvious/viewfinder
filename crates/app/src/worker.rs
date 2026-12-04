@@ -32,6 +32,8 @@ const ERROR_REST: Duration = Duration::from_secs(20);
 const ABSENT_CHECK: Duration = Duration::from_secs(10);
 const REOPEN: Duration = Duration::from_secs(2);
 const ARRIVAL_SETTLE: Duration = Duration::from_millis(500);
+/// How soon a camera that didn't take the close is opened and closed again.
+const RECLOSE: Duration = Duration::from_secs(5);
 const EASE: f32 = 0.04;
 /// How much cooler than skin's target the middle of Warmth sits, where it looked right live.
 const COOLER: f32 = 0.05;
@@ -382,6 +384,7 @@ fn camera_loop(hub: &Hub, commands: &Receiver<Command>) {
         last_frame: Instant::now(),
         rest_until: None,
         failing_since: None,
+        reclose: None,
         exposure: SteadyState {
             started: Instant::now(),
             steady: Steady::default(),
@@ -436,6 +439,8 @@ struct CameraThread<'a> {
     last_frame: Instant,
     rest_until: Option<Instant>,
     failing_since: Option<Instant>,
+    /// A close the camera refused, which may have left its live view and sensor running.
+    reclose: Option<Instant>,
     exposure: SteadyState,
     pulled: u64,
     focus: FocusState,
@@ -463,6 +468,11 @@ impl CameraThread<'_> {
         }
         let wanted = !self.hub.hidden() && self.last_watched.is_some_and(|t| t.elapsed() < LINGER);
         if !wanted {
+            if self.reclose.is_some_and(|t| t.elapsed() >= RECLOSE) {
+                self.reclose = None;
+                log("opening the camera again to finish closing it");
+                self.open();
+            }
             if self.hub.paused.load(Ordering::Relaxed) {
                 if resume_asked(self.commands, Duration::from_millis(250)) {
                     self.window_alone = Some(Instant::now());
@@ -480,7 +490,7 @@ impl CameraThread<'_> {
                 });
             }
             if let Some(cam) = self.camera.take() {
-                let closed = cam.close();
+                let closed = self.close(cam);
                 self.hub.update(|s| {
                     s.live = false;
                     s.fps = 0.0;
@@ -504,6 +514,18 @@ impl CameraThread<'_> {
         let mut stalled = false;
         let result = self.pass(&mut stalled);
         self.settle(result, stalled);
+    }
+
+    fn close(&mut self, cam: Camera) -> Result<(), canon::Error> {
+        let closed = cam.close();
+        self.reclose = match &closed {
+            Err(e) if *e != canon::Error::Disconnected => {
+                log(&format!("the camera didn't take the close: {e}"));
+                Some(Instant::now())
+            }
+            _ => None,
+        };
+        closed
     }
 
     fn release(&mut self) -> Result<(), String> {
@@ -823,7 +845,7 @@ impl CameraThread<'_> {
         let failing = self.failing_since.is_some_and(|t| t.elapsed() >= FAILING);
         if stalled || failing {
             if let Some(cam) = self.camera.take() {
-                cam.close().ok();
+                self.close(cam).ok();
             }
             self.rest_until = Some(Instant::now() + if stalled { REST } else { ERROR_REST });
             self.failing_since = None;
