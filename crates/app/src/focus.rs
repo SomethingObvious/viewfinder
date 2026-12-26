@@ -7,8 +7,14 @@ use crate::face::Face;
 const REGION: [f32; 4] = [0.2, 0.25, 0.6, 0.45];
 /// Every second pixel of every second row keeps the cost near 0.1 ms a frame.
 const STEP: usize = 2;
-/// Live view lags the body by one or two frames and the lens takes a moment to settle.
-const SKIP: u64 = 3;
+/// Frames to wait after each `DriveLens` size for the motor to finish and live view to show it.
+const fn skip_for(step: i8) -> u64 {
+    match step.unsigned_abs() {
+        1 => 4,
+        2 => 5,
+        _ => 9,
+    }
+}
 /// Noise moves a single frame's reading by a few percent.
 const AVERAGE: u32 = 2;
 /// The gap between better and worse keeps noise from turning the search around.
@@ -19,16 +25,17 @@ const STILL: u32 = 5;
 const FLAT: f32 = 1.15;
 const TURNS: u32 = 6;
 const DARK: u32 = 8;
-/// About 1.5 s at 28 fps, since the face finder only looks twice a second.
-const FACE_WAIT: u64 = 42;
+/// About 3 s at 30 fps, so cold-start face detection has time to come up when the app opens.
+const FACE_WAIT: u64 = 90;
 
 /// `DriveLens` step sizes, biggest first, and the limit on moves including the ones back.
 pub(crate) const SEARCH: (&[i8], u32) = (&[3, 2, 1], 48);
-/// Always Focus only nudges, so a refocus never sweeps far from where the picture was sharp.
-pub(crate) const NUDGE: (&[i8], u32) = (&[1], 12);
+/// Always Focus and post-restore refinement use medium then fine steps, so they reach a lean or
+/// motor tolerance without sweeping far off the face.
+pub(crate) const NUDGE: (&[i8], u32) = (&[2, 1], 24);
 
 /// Mean square neighbour difference over the square of the mean, so exposure doesn't change it.
-pub(crate) fn sharpness(pixels: &[u8], width: usize, rgb: bool, face: Option<Face>) -> Option<f32> {
+pub(crate) fn sharpness(pixels: &[u8], width: usize, face: Option<Face>) -> Option<f32> {
     let face = face?;
     if width == 0 {
         return Some(0.0);
@@ -45,8 +52,7 @@ pub(crate) fn sharpness(pixels: &[u8], width: usize, rgb: bool, face: Option<Fac
         share(face.y, face.h, top + h).min(height.saturating_sub(1)),
     );
     // Green carries most of the detail in RGB and costs a third of working out luma.
-    let channel = usize::from(rgb);
-    let luma = |px: &[u8; 3]| u32::from(px.get(channel).copied().unwrap_or_default());
+    let luma = |px: &[u8; 3]| u32::from(px[1]);
     let (mut energy, mut sum, mut n) = (0u64, 0u64, 0u64);
     let rows = pixels.chunks_exact(width * 3);
     for (row, below) in rows
@@ -115,6 +121,7 @@ pub(crate) struct Search {
     back: Vec<i8>,
     end: Option<Report>,
     report: Report,
+    capped: bool,
 }
 
 impl Search {
@@ -141,6 +148,7 @@ impl Search {
             back: Vec::new(),
             end: None,
             report: Report::Searching,
+            capped: false,
         }
     }
 
@@ -149,12 +157,27 @@ impl Search {
         self
     }
 
+    /// Waits out a camera exposure change so frames at different ISOs aren't compared.
+    pub(crate) fn pause(&mut self, pulled: u64, frames: u64) {
+        self.wait = self.wait.max(pulled + frames);
+        (self.sum, self.count) = (0.0, 0);
+        if self.moves.is_empty() {
+            self.best = None;
+            self.range = (f32::INFINITY, 0.0);
+        }
+    }
+
     pub(crate) const fn report(&self) -> Report {
         self.report
     }
 
     pub(crate) const fn done(&self) -> bool {
         !matches!(self.report, Report::Searching)
+    }
+
+    /// True when the search hit its move limit while still climbing toward a peak.
+    pub(crate) const fn capped(&self) -> bool {
+        self.capped
     }
 
     pub(crate) fn update(&mut self, frame: u64, sharpness: Option<f32>, pulled: u64) -> Option<i8> {
@@ -201,9 +224,17 @@ impl Search {
                 if self.size + 1 >= self.sizes.len() {
                     return self.settle(pulled);
                 }
+                let coarse = self.sizes.get(self.size).copied().unwrap_or(1);
                 self.size += 1;
+                self.turn(reading, false);
+                // On the T3 kit lens size 3 is ~9x size 2, so walking back from a size 3
+                // overshoot needs more flat steps before turning away from the peak.
+                if coarse >= 3 {
+                    self.allow = STILL * 2;
+                }
+            } else {
+                self.turn(reading, false);
             }
-            self.turn(reading, false);
         } else {
             self.still += 1;
             if self.still >= self.allow {
@@ -227,17 +258,41 @@ impl Search {
         self.leg_moves = 0;
     }
 
+    fn net_undo(&self, at: usize, extra: Option<i8>) -> u32 {
+        let since = self.moves.get(at..).unwrap_or_default();
+        self.sizes
+            .iter()
+            .map(|&size| {
+                let net: i32 = since
+                    .iter()
+                    .copied()
+                    .chain(extra)
+                    .filter(|s| s.abs() == size)
+                    .map(|s| i32::from(s.signum()))
+                    .sum();
+                net.unsigned_abs()
+            })
+            .sum()
+    }
+
     fn step(&mut self, pulled: u64) -> Option<i8> {
         let size = self.sizes.get(self.size).copied().unwrap_or(1);
+        let step = size * self.dir;
         let best = self.best.map_or(0, |b| b.1);
-        let back = (self.moves.len() + 1 - best) as u32;
+        let undo_to = if self.range.1 < self.range.0 * FLAT {
+            0
+        } else {
+            best
+        };
+        let back = self.net_undo(undo_to, Some(step));
         if self.made + 1 + back > self.limit {
+            // Already on the way back from the peak, it needs no bigger search.
+            self.capped = self.rose && self.moves.len().saturating_sub(best) <= 1;
             return self.settle(pulled);
         }
-        let step = size * self.dir;
         self.moves.push(step);
         self.leg_moves += 1;
-        self.moved(pulled);
+        self.moved(pulled, step);
         Some(step)
     }
 
@@ -273,27 +328,27 @@ impl Search {
             self.report = self.end.take().unwrap_or(Report::Focused);
             return None;
         };
-        self.moved(pulled);
+        self.moved(pulled, step);
         Some(step)
     }
 
-    const fn moved(&mut self, pulled: u64) {
+    const fn moved(&mut self, pulled: u64, step: i8) {
         self.made += 1;
-        self.wait = pulled + SKIP;
+        self.wait = pulled + skip_for(step);
     }
 }
 
 /// A share of the sharpness after focusing. Turning the head moves it less than this, and
 /// leaning in more.
-const LOST: f32 = 0.22;
+const LOST: f32 = 0.18;
 /// A face this much wider or narrower than after focusing has moved nearer or farther. Sharpness
 /// alone misses a step back, since a smaller face packs its detail into fewer pixels and reads
 /// sharper, which cancels the blur.
-const MOVED: f32 = 0.15;
+const MOVED: f32 = 0.10;
 /// Both scale how long a change takes to start a refocus, so they move together.
-const LOST_FOR: f64 = 1.4;
+const LOST_FOR: f64 = 1.1;
 const QUIET: f64 = 1.0;
-const TAU: f64 = 0.35;
+const TAU: f64 = 0.20;
 
 #[derive(Debug, Default)]
 pub(crate) struct Watch {
@@ -524,13 +579,14 @@ pub(crate) mod tests {
     fn waits_out_the_frames_behind_a_move() {
         let mut search = Search::new(SEARCH);
         assert_eq!(search.update(1, Some(2.0), 1), None);
-        let first = search.update(2, Some(2.0), 2);
-        assert!(first.is_some());
-        for frame in 3..=2 + SKIP {
+        let first = search.update(2, Some(2.0), 2).expect("first move");
+        let skip = skip_for(first);
+        assert!(skip > skip_for(1), "big steps wait longer for the motor");
+        for frame in 3..=2 + skip {
             assert_eq!(search.update(frame, Some(0.1), frame), None);
         }
-        assert_eq!(search.update(3 + SKIP, Some(2.0), 3 + SKIP), None);
-        assert!(search.update(4 + SKIP, Some(2.0), 4 + SKIP).is_some());
+        assert_eq!(search.update(3 + skip, Some(2.0), 3 + skip), None);
+        assert!(search.update(4 + skip, Some(2.0), 4 + skip).is_some());
     }
 
     #[test]
@@ -584,12 +640,66 @@ pub(crate) mod tests {
 
     #[test]
     fn nudging_finds_a_small_drift_with_small_steps() {
-        let mut lens = Lens::new(300.0, 304.0);
-        let r = run(&mut lens, NUDGE);
-        assert_eq!(r.report, Report::Focused);
-        assert!((r.at - 304.0).abs() <= 2.0, "ended at {}", r.at);
-        assert!(r.moves <= NUDGE.1);
-        assert!(r.frames < 200);
+        for peak in [304.0, 290.0, 314.0] {
+            let mut lens = Lens::new(300.0, peak);
+            let r = run(&mut lens, NUDGE);
+            assert_eq!(r.report, Report::Focused, "peak {peak}");
+            assert!((r.at - peak).abs() <= 2.5, "peak {peak}: ended at {}", r.at);
+            assert!(r.moves <= NUDGE.1, "peak {peak}: {} moves", r.moves);
+            assert!(r.frames < 260, "peak {peak}: {} frames", r.frames);
+        }
+    }
+
+    #[test]
+    fn converges_on_t3_kit_lens_ratios() {
+        for (start, peak, detail) in [
+            (0.0, 80.0, 2.0),
+            (0.0, 70.0, 1.2),
+            (25.0, 85.0, 1.5),
+            (180.0, 75.0, 1.5),
+        ] {
+            let mut lens = Lens::new(start, peak);
+            lens.detail = detail;
+            let mut search = Search::new(SEARCH);
+            let mut frame = 0;
+            while !search.done() && frame < 2000 {
+                frame += 1;
+                let s = lens.frame();
+                if let Some(step) = search.update(frame, Some(s), frame) {
+                    let units = match step.unsigned_abs() {
+                        1 => 1.0,
+                        2 => 2.1,
+                        _ => 19.0,
+                    };
+                    let dir = step.signum();
+                    let lost = if lens.last_dir != 0 && dir != lens.last_dir {
+                        lens.backlash.min(units)
+                    } else {
+                        0.0
+                    };
+                    lens.last_dir = dir;
+                    lens.at = (lens.at + f64::from(dir) * (units - lost)).clamp(0.0, 475.0);
+                }
+            }
+            assert_eq!(search.report(), Report::Focused, "{start} to {peak}");
+            assert!(
+                (lens.at - peak).abs() <= 4.0,
+                "{start} to {peak}: ended at {}",
+                lens.at
+            );
+        }
+    }
+
+    #[test]
+    fn pause_waits_out_an_exposure_change() {
+        let mut search = Search::new(NUDGE);
+        assert_eq!(search.update(1, Some(2.0), 1), None);
+        search.pause(1, 6);
+        for frame in 2..=7 {
+            assert_eq!(search.update(frame, Some(4.0), frame), None);
+        }
+        assert_eq!(search.update(8, Some(4.0), 8), None);
+        assert!(search.update(9, Some(4.0), 9).is_some());
     }
 
     #[test]
@@ -623,7 +733,7 @@ pub(crate) mod tests {
         let mut asked = None;
         for i in 0..(10 * 28) {
             let t = f64::from(i) / 28.0;
-            let (s, width) = if t >= 5.0 { (3.3, 220.0) } else { (3.0, 300.0) };
+            let (s, width) = if t >= 5.0 { (3.3, 264.0) } else { (3.0, 300.0) };
             if watch.update(t, Some((s, width))) && asked.is_none() {
                 asked = Some(t);
             }
@@ -669,17 +779,16 @@ pub(crate) mod tests {
 
     #[test]
     fn sharpness_falls_with_blur_but_not_with_exposure() {
-        let read = |pixels: &[u8], width, rgb| sharpness(pixels, width, rgb, FACE).unwrap();
-        let [sharp, soft, softer] = [0, 1, 4].map(|b| read(&chart(b, 1.0), 1056, true));
+        let read = |pixels: &[u8], width| sharpness(pixels, width, FACE).unwrap();
+        let [sharp, soft, softer] = [0, 1, 4].map(|b| read(&chart(b, 1.0), 1056));
         assert!(
             sharp > soft * 1.5 && soft > softer * 1.5,
             "{sharp} {soft} {softer}"
         );
-        let dim = read(&chart(1, 0.5), 1056, true);
+        let dim = read(&chart(1, 0.5), 1056);
         assert!((dim / soft - 1.0).abs() < 0.05, "{dim} {soft}");
-        assert!(read(&chart(0, 1.0), 1056, false) > 0.0);
-        assert!(read(&vec![0u8; 1056 * 704 * 3], 1056, true).abs() < f32::EPSILON);
-        assert!(read(&[], 0, true).abs() < f32::EPSILON);
+        assert!(read(&vec![0u8; 1056 * 704 * 3], 1056).abs() < f32::EPSILON);
+        assert!(read(&[], 0).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -698,10 +807,10 @@ pub(crate) mod tests {
                 h: 250,
             })
         };
-        assert!(sharpness(&frame, 1056, true, face(20, 20)).unwrap() > 0.1);
-        let middle = sharpness(&frame, 1056, true, face(400, 220)).unwrap();
+        assert!(sharpness(&frame, 1056, face(20, 20)).unwrap() > 0.1);
+        let middle = sharpness(&frame, 1056, face(400, 220)).unwrap();
         assert!(middle.abs() < f32::EPSILON, "{middle}");
-        assert_eq!(sharpness(&frame, 1056, true, None), None);
+        assert_eq!(sharpness(&frame, 1056, None), None);
     }
 
     pub(crate) fn best_ms(mut f: impl FnMut()) -> f64 {
@@ -720,7 +829,7 @@ pub(crate) mod tests {
     fn sharpness_is_cheap() {
         let frame = chart(1, 1.0);
         let ms = best_ms(|| {
-            assert!(sharpness(std::hint::black_box(&frame), 1056, true, FACE) > Some(0.0));
+            assert!(sharpness(std::hint::black_box(&frame), 1056, FACE) > Some(0.0));
         });
         if !cfg!(debug_assertions) {
             assert!(ms < 0.3, "{ms:.3} ms a frame");

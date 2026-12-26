@@ -99,13 +99,13 @@ pub(crate) struct Greys {
 impl Greys {
     /// Plain grey world would read a red shirt as a red light. Narrowing on the pixels nearest
     /// the middle colour drops shirts, skin and screens and keeps walls, paper and grey clothes.
-    pub(crate) fn cast(&mut self, pixels: &[u8], width: usize, rgb: bool) -> Option<Cast> {
+    pub(crate) fn cast(&mut self, pixels: &[u8], width: usize) -> Option<Cast> {
         self.samples.clear();
         if width == 0 {
             return None;
         }
         for row in pixels.chunks_exact(width * 3).step_by(STRIDE) {
-            self.sample(row, STRIDE, rgb);
+            self.sample(row, STRIDE);
         }
         let centre = self.narrow()?;
         let enough =
@@ -118,13 +118,7 @@ impl Greys {
     }
 
     /// From the cheeks and nose, where there's least hair, eye and lip.
-    pub(crate) fn skin(
-        &mut self,
-        pixels: &[u8],
-        width: usize,
-        rgb: bool,
-        face: Face,
-    ) -> Option<Cast> {
+    pub(crate) fn skin(&mut self, pixels: &[u8], width: usize, face: Face) -> Option<Cast> {
         self.samples.clear();
         // Clipped to the frame, so a face partly off the right edge still gives its cheeks.
         let (x0, x1) = (
@@ -146,7 +140,7 @@ impl Greys {
             .step_by(step)
         {
             if let Some(cheeks) = row.get(x0 * 3..x1 * 3) {
-                self.sample(cheeks, step, rgb);
+                self.sample(cheeks, step);
             }
         }
         let centre = self.narrow()?;
@@ -156,9 +150,9 @@ impl Greys {
         })
     }
 
-    fn sample(&mut self, run: &[u8], step: usize, rgb: bool) {
+    fn sample(&mut self, run: &[u8], step: usize) {
         for px in run.as_chunks::<3>().0.iter().step_by(step) {
-            let [r, g, b] = if rgb { *px } else { ycc_to_rgb(*px) };
+            let [r, g, b] = *px;
             let (hi, lo) = (r.max(g).max(b), r.min(g).min(b));
             if !(DARK..CLIPPED).contains(&hi) || lo == 0 {
                 continue;
@@ -290,16 +284,6 @@ fn median(axis: &mut Vec<f32>, values: impl Iterator<Item = f32>) -> Option<f32>
     }
     let (_, m, _) = axis.select_nth_unstable_by(mid, f32::total_cmp);
     Some(*m)
-}
-
-fn ycc_to_rgb([y, cb, cr]: [u8; 3]) -> [u8; 3] {
-    let (y, cb, cr) = (i32::from(y) << 16, i32::from(cb) - 128, i32::from(cr) - 128);
-    let c = |v: i32| ((v + (1 << 15)) >> 16).clamp(0, 255) as u8;
-    [
-        c(y + 91_881 * cr),
-        c(y - 22_554 * cb - 46_802 * cr),
-        c(y + 116_130 * cb),
-    ]
 }
 
 /// With a 2.2 gamma, a gain in linear light is a fixed multiple of the code.
@@ -696,8 +680,8 @@ mod tests {
     fn balance_takes_a_lamps_leftover_off_grey() {
         let mut greys = Greys::default();
         // Grey under a 2,500 K lamp through the 3,200 K Tungsten preset.
-        let frame = frame(2500.0, 3200.0, 0.0, true, 1);
-        let cast = greys.cast(&frame, 528, true).unwrap();
+        let frame = frame(2500.0, 3200.0, 0.0, 1);
+        let cast = greys.cast(&frame, 528).unwrap();
         assert!(cast.warm > 0.2, "{cast:?}");
         let lut = balance_lut(cast);
         let fixed: Vec<u8> = frame
@@ -710,7 +694,7 @@ mod tests {
                     .unwrap()
             })
             .collect();
-        let after = greys.cast(&fixed, 528, true).unwrap();
+        let after = greys.cast(&fixed, 528).unwrap();
         // Rounding to 8 bits leaves about 8 mireds, inside `TOLERANCE`.
         assert!(
             after.warm.abs() < cast.warm / 4.0 && after.tint.abs() < 0.05,
@@ -777,7 +761,7 @@ mod tests {
                     .copy_from_slice(&blue_skin);
             }
         }
-        let reading = Greys::default().skin(&frame, w, true, face).unwrap();
+        let reading = Greys::default().skin(&frame, w, face).unwrap();
         let mut skin = Skin {
             first: Instant::now().checked_sub(SKIN_LOCK),
             ..Skin::default()
@@ -790,7 +774,7 @@ mod tests {
             .map(|(c, t)| *t.get(usize::from(*c)).unwrap());
         let fixed: Vec<u8> = fixed.collect();
         let after = Greys::default()
-            .skin(&fixed.repeat(w * h), w, true, face)
+            .skin(&fixed.repeat(w * h), w, face)
             .unwrap();
         assert!(
             (after.warm - super::SKIN.warm).abs() < 0.05
@@ -815,7 +799,7 @@ mod tests {
         clippy::many_single_char_names,
         reason = "pixel coordinates and channels"
     )]
-    fn frame(light: f32, set: f32, shirt: f32, rgb: bool, seed: u32) -> Vec<u8> {
+    fn frame(light: f32, set: f32, shirt: f32, seed: u32) -> Vec<u8> {
         let (w, h) = (528usize, 352usize);
         let (lamp, camera) = (black_body(light), black_body(set));
         let gain = [0, 1, 2].map(|i| {
@@ -849,25 +833,14 @@ mod tests {
                     .round()
                     .clamp(0.0, 255.0) as u8
             });
-            if rgb {
-                out.extend_from_slice(&px);
-            } else {
-                out.extend_from_slice(&rgb_to_ycc(px));
-            }
+            out.extend_from_slice(&px);
         }
         out
     }
 
-    fn rgb_to_ycc([r, g, b]: [u8; 3]) -> [u8; 3] {
-        let (r, g, b) = (f32::from(r), f32::from(g), f32::from(b));
-        let y = 0.299 * r + 0.587 * g + 0.114 * b;
-        [y, 128.0 + (b - y) / 1.772, 128.0 + (r - y) / 1.402]
-            .map(|v| v.round().clamp(0.0, 255.0) as u8)
-    }
-
-    fn seen(light: f32, set: f32, shirt: f32, rgb: bool) -> f32 {
+    fn seen(light: f32, set: f32, shirt: f32) -> f32 {
         let cast = Greys::default()
-            .cast(&frame(light, set, shirt, rgb, 1), 528, rgb)
+            .cast(&frame(light, set, shirt, 1), 528)
             .expect("greys");
         1e6 / mired_of(cast.warm + locus(mired(set)))
     }
@@ -880,20 +853,18 @@ mod tests {
             (4200.0, 3200.0),
             (6500.0, 4000.0),
         ] {
-            for rgb in [true, false] {
-                let got = seen(light, set, 0.0, rgb);
-                assert!(
-                    (mired(got) - mired(light)).abs() < 8.0,
-                    "{light} K through {set} K read as {got} K, rgb {rgb}"
-                );
-            }
+            let got = seen(light, set, 0.0);
+            assert!(
+                (mired(got) - mired(light)).abs() < 8.0,
+                "{light} K through {set} K read as {got} K"
+            );
         }
     }
 
     #[test]
     fn a_red_shirt_is_not_the_light() {
         for shirt in [0.0, 0.3, 0.45] {
-            let got = seen(3400.0, 3400.0, shirt, true);
+            let got = seen(3400.0, 3400.0, shirt);
             assert!(
                 (mired(got) - mired(3400.0)).abs() < 8.0,
                 "shirt {shirt} read as {got} K"
@@ -904,10 +875,10 @@ mod tests {
     #[test]
     fn nothing_grey_says_nothing() {
         let red = [180u8, 30, 40].repeat(200 * 100);
-        assert_eq!(Greys::default().cast(&red, 200, true), None);
+        assert_eq!(Greys::default().cast(&red, 200), None);
         let black = vec![0u8; 200 * 100 * 3];
-        assert_eq!(Greys::default().cast(&black, 200, true), None);
-        assert_eq!(Greys::default().cast(&[], 0, true), None);
+        assert_eq!(Greys::default().cast(&black, 200), None);
+        assert_eq!(Greys::default().cast(&[], 0), None);
     }
 
     #[test]
@@ -991,7 +962,7 @@ mod tests {
                     _ if responds => 1e6 / (mired(light(t)) * 0.67 + mired(5200.0) * 0.33),
                     _ => 5200.0,
                 };
-                cast = greys.cast(&frame(light(t), shown, shirt(t), true, i), 528, true);
+                cast = greys.cast(&frame(light(t), shown, shirt(t), i), 528);
             }
             if let Some(c) = steady.update(t, cast, &cam) {
                 changes.push((t, c));

@@ -7,6 +7,7 @@ use std::time::Duration;
 use crate::ptp::{
     DeviceInfo, OP_GET_DEVICE_INFO, OP_GET_OBJECT, OP_GET_OBJECT_INFO, RC_ACCESS_DENIED,
     RC_INVALID_OBJECT_HANDLE, RC_OK, Reader, Transport, check, find_jpeg, parse_device_info,
+    patiently,
 };
 use crate::{Error, Format, Result, Source};
 
@@ -50,6 +51,8 @@ pub struct Sony<T> {
     t: T,
     name: String,
     buf: Vec<u8>,
+    /// The body gave up its dials, and gets them back at the end.
+    in_charge: bool,
 }
 
 impl<T: Transport> Sony<T> {
@@ -98,12 +101,18 @@ impl<T: Transport> Sony<T> {
             t.read(OP_SDIO_CONNECT, &[3, 0, 0], &mut buf)?,
         )?;
         // Puts the PC in charge of the dials. gphoto ignores a refusal too.
-        t.write(
+        let code = t.write(
             OP_SDIO_SET_EXT_DEVICE_PROP_VALUE,
             &[PROP_PRIORITY_MODE.into()],
             &[1],
         )?;
-        Ok(Self { t, name, buf })
+        let in_charge = code == RC_OK;
+        Ok(Self {
+            t,
+            name,
+            buf,
+            in_charge,
+        })
     }
 }
 
@@ -147,8 +156,21 @@ impl<T: Transport + Send> Source for Sony<T> {
         }
     }
 
-    fn close(self: Box<Self>) -> Result<()> {
-        Ok(())
+    fn close(mut self: Box<Self>) -> Result<()> {
+        // Sent even when the body didn't answer the request with OK, as its dials could have been
+        // left off by a crash. Windows keeps the session open, and the body ignores its dials until it's told.
+        let code = patiently(20, || {
+            self.t.write(
+                OP_SDIO_SET_EXT_DEVICE_PROP_VALUE,
+                &[PROP_PRIORITY_MODE.into()],
+                &[0],
+            )
+        })?;
+        if self.in_charge {
+            check(OP_SDIO_SET_EXT_DEVICE_PROP_VALUE, code)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -198,6 +220,7 @@ mod tests {
             step(OP_GET_OBJECT, &[LIVE_VIEW], RC_OK).reply(&reply(&jpeg)),
             step(OP_GET_OBJECT_INFO, &[LIVE_VIEW], RC_OK),
             step(OP_GET_OBJECT, &[LIVE_VIEW], 0x2002),
+            step(OP_SDIO_SET_EXT_DEVICE_PROP_VALUE, &[0xD25A], RC_OK).sent(&[0]),
         ]);
         let mut cam = Box::new(Sony::open(Script::new(steps)).unwrap());
         assert_eq!(cam.model(), "Sony ILCE-7M3");
@@ -208,8 +231,31 @@ mod tests {
         assert_eq!(cam.frame(&mut out).unwrap(), Some(Format::Jpeg));
         assert_eq!(out, jpeg);
         assert!(cam.frame(&mut out).is_err());
-        assert!(cam.t.done());
         cam.close().unwrap();
+    }
+
+    #[test]
+    fn a_body_that_kept_its_dials_closes_anyway() {
+        let mut steps = handshake(1);
+        steps.pop();
+        steps.push(
+            step(
+                OP_SDIO_SET_EXT_DEVICE_PROP_VALUE,
+                &[0xD25A],
+                RC_ACCESS_DENIED,
+            )
+            .sent(&[1]),
+        );
+        steps.push(
+            step(
+                OP_SDIO_SET_EXT_DEVICE_PROP_VALUE,
+                &[0xD25A],
+                RC_ACCESS_DENIED,
+            )
+            .sent(&[0]),
+        );
+        let cam = Sony::open(Script::new(steps)).unwrap();
+        Box::new(cam).close().unwrap();
     }
 
     #[test]

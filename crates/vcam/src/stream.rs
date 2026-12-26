@@ -48,7 +48,8 @@ const PLACEHOLDER_Y: u8 = 40;
 const NEUTRAL_UV: u8 = 128;
 
 /// Every format offered, the default first. 720p is what calls send, and apps that took 1080p
-/// and scaled it down themselves came out softer for the same bits.
+/// and scaled it down themselves came out softer for the same bits. A 640x480 one would put
+/// bars on every web page that doesn't ask for a size, since browsers pick the nearest to it.
 pub(crate) const FORMATS: [Format; 7] = [
     Format {
         width: 1280,
@@ -350,12 +351,19 @@ impl Inner {
         lock(&self.state).source = source.downgrade().ok().map(WeakSource);
     }
 
-    pub fn set_allocator(&self, allocator: IMFVideoSampleAllocator) -> Result<()> {
+    #[expect(
+        unsafe_code,
+        reason = "uninitializing the previous allocator is a COM call"
+    )]
+    pub fn set_allocator(&self, allocator: Option<IMFVideoSampleAllocator>) -> Result<()> {
         let mut s = self.check()?;
         if s.stream == MF_STREAM_STATE_RUNNING {
             return Err(MF_E_INVALIDREQUEST.into());
         }
-        s.allocator = Some(allocator);
+        if let Some(old) = std::mem::replace(&mut s.allocator, allocator) {
+            // SAFETY: the previous allocator is live and the stream is not running.
+            unsafe { old.UninitializeSampleAllocator().ok() };
+        }
         // A paused stream only rebuilds on a format change, so this makes the restart one.
         s.format = None;
         Ok(())
@@ -400,6 +408,15 @@ impl Inner {
                         TIMER_ALL_ACCESS.0,
                     )?
                 };
+            }
+            // Keep the stream's own descriptor in sync with Start's cloned presentation
+            // descriptor, so SetStreamState(RUNNING) does not revert to the initial 720p type.
+            let canonical = media_type(f)?;
+            // SAFETY: the descriptor and `canonical` are live COM objects.
+            unsafe {
+                self.descriptor
+                    .GetMediaTypeHandler()?
+                    .SetCurrentMediaType(&canonical)?;
             }
             s.scratch.resize(f.bytes(), 0);
             s.last.resize(f.bytes(), 0);
@@ -482,8 +499,14 @@ impl Inner {
                 self.start(&ty, now, false)
             }
             MF_STREAM_STATE_STOPPED => self.stop(false),
-            MF_STREAM_STATE_PAUSED if current == MF_STREAM_STATE_RUNNING => {
+            MF_STREAM_STATE_PAUSED => {
                 let mut s = self.check()?;
+                if s.stream == MF_STREAM_STATE_PAUSED {
+                    return Ok(());
+                }
+                if s.stream != MF_STREAM_STATE_RUNNING {
+                    return Err(MF_E_INVALID_STATE_TRANSITION.into());
+                }
                 s.disarm();
                 s.stream = MF_STREAM_STATE_PAUSED;
                 Ok(())

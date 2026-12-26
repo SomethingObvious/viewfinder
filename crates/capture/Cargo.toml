@@ -12,10 +12,20 @@ shared.workspace = true
 windows-core.workspace = true
 windows = { workspace = true, features = [
     "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_DirectShow",
     "Win32_Media_MediaFoundation",
+    "Win32_Networking_WinHttp",
+    "Win32_Security_Cryptography",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
     "Win32_System_Registry",
+    "Win32_System_Variant",
 ] }
+
+[dev-dependencies]
+windows = { workspace = true, features = ["Win32_UI_Shell_PropertiesSystem"] }
 
 [lints]
 workspace = true

@@ -309,6 +309,123 @@ fn open_yuy2(
     Ok((source, reader))
 }
 
+/// Waits up to 10 seconds, so an event that never comes fails the test instead of hanging it.
+#[expect(unsafe_code, reason = "Media Foundation is a COM API")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test may wait for the camera's next event"
+)]
+fn next_event(from: &IMFMediaEventGenerator) -> windows_core::Result<IMFMediaEvent> {
+    for _ in 0..1000 {
+        // SAFETY: a plain COM call that returns at once.
+        match unsafe { from.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+            Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            event => return event,
+        }
+    }
+    Err(MF_E_NO_EVENTS_AVAILABLE.into())
+}
+
+#[expect(unsafe_code, reason = "Media Foundation is a COM API")]
+fn next_sample_bytes(stream: &IMFMediaStream2) -> windows_core::Result<u32> {
+    // SAFETY: plain COM calls on a running stream.
+    unsafe {
+        stream.RequestSample(None)?;
+        loop {
+            let ev = next_event(stream)?;
+            if ev.GetType()? == MEMediaSample.0 as u32 {
+                let val = ev.GetValue()?;
+                let sample: IMFSample = val
+                    .Anonymous
+                    .Anonymous
+                    .Anonymous
+                    .punkVal
+                    .as_ref()
+                    .ok_or(E_POINTER)?
+                    .cast()?;
+                let buf: IMF2DBuffer = sample.GetBufferByIndex(0)?.cast()?;
+                return buf.GetContiguousLength();
+            }
+        }
+    }
+}
+
+#[expect(unsafe_code, reason = "Media Foundation is a COM API")]
+fn check_restart_and_allocator(activate: &IMFActivate) -> windows_core::Result<()> {
+    // SAFETY: plain COM calls on a fresh source from `activate`.
+    unsafe {
+        let source: IMFMediaSourceEx = activate.ActivateObject()?;
+        let pd = source.CreatePresentationDescriptor()?;
+        let mut selected = windows_core::BOOL(0);
+        let mut sd = None;
+        pd.GetStreamDescriptorByIndex(0, &raw mut selected, &raw mut sd)?;
+        let handler = sd.ok_or(E_POINTER)?.GetMediaTypeHandler()?;
+        let full_hd = (0..)
+            .map_while(|i| handler.GetMediaTypeByIndex(i).ok())
+            .find(|t| {
+                t.GetGUID(&MF_MT_SUBTYPE).ok() == Some(MFVideoFormat_NV12)
+                    && t.GetUINT64(&MF_MT_FRAME_SIZE).ok() == Some(frame_size(1920, 1080))
+            })
+            .ok_or(MF_E_INVALIDMEDIATYPE)?;
+        handler.SetCurrentMediaType(&full_hd)?;
+
+        let start = windows::Win32::System::Com::StructuredStorage::PROPVARIANT::default();
+        source.Start(&pd, std::ptr::null(), &raw const start)?;
+        let stream: IMFMediaStream2 = loop {
+            let ev = next_event(&source)?;
+            if ev.GetType()? == MENewStream.0 as u32 {
+                let val = ev.GetValue()?;
+                break val
+                    .Anonymous
+                    .Anonymous
+                    .Anonymous
+                    .punkVal
+                    .as_ref()
+                    .ok_or(E_POINTER)?
+                    .cast()?;
+            }
+        };
+        let want_bytes = Format {
+            width: 1920,
+            height: 1080,
+            fourcc: NV12,
+        }
+        .bytes() as u32;
+
+        // Pausing, clearing the allocator, and resuming must rebuild the fallback allocator at 1080p.
+        stream.SetStreamState(MF_STREAM_STATE_PAUSED)?;
+        source
+            .cast::<IMFSampleAllocatorControl>()?
+            .SetDefaultAllocator(0, None)?;
+        stream.SetStreamState(MF_STREAM_STATE_RUNNING)?;
+        assert_eq!(next_sample_bytes(&stream)?, want_bytes);
+
+        // Stopping, refusing pause while stopped, and restarting via SetStreamState must stay 1080p.
+        stream.SetStreamState(MF_STREAM_STATE_STOPPED)?;
+        assert_eq!(
+            stream
+                .SetStreamState(MF_STREAM_STATE_PAUSED)
+                .err()
+                .map(|e| e.code()),
+            Some(MF_E_INVALID_STATE_TRANSITION)
+        );
+        stream.SetStreamState(MF_STREAM_STATE_RUNNING)?;
+        let current = stream
+            .GetStreamDescriptor()?
+            .GetMediaTypeHandler()?
+            .GetCurrentMediaType()?;
+        assert_eq!(
+            current.GetUINT64(&MF_MT_FRAME_SIZE)?,
+            frame_size(1920, 1080)
+        );
+        assert_eq!(next_sample_bytes(&stream)?, want_bytes);
+        source.Shutdown()?;
+    }
+    Ok(())
+}
+
 #[test]
 #[expect(unsafe_code, reason = "Media Foundation is a COM API")]
 #[expect(
@@ -385,7 +502,9 @@ fn serves_paced_frames_from_shared_memory() {
     unsafe {
         source.Shutdown().unwrap();
         assert_eq!(source.Shutdown().unwrap_err().code(), MF_E_SHUTDOWN);
-        drop((reader, source, activate, factory));
+        drop((reader, source));
+        check_restart_and_allocator(&activate).unwrap();
+        drop((activate, factory));
         MFShutdown().unwrap();
     }
     assert_eq!(DllCanUnloadNow(), S_OK);

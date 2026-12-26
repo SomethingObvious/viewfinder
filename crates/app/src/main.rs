@@ -4,10 +4,13 @@
 
 mod adjust;
 mod autoframe;
+mod cover;
 mod exposure;
 mod face;
 mod focus;
 mod general;
+mod hotkeys;
+mod photo;
 mod pipeline;
 mod pixels;
 mod selection;
@@ -33,10 +36,6 @@ use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::Threading::{
     CreateEventW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent, WaitForSingleObject,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey,
-};
-use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
 use windows::core::w;
 
 use pipeline::Look;
@@ -56,14 +55,16 @@ fn main() -> eframe::Result {
     full_speed();
     let hub = Hub::new(load_look());
     *worker::lock(&hub.exposure) = exposure::load();
-    *worker::lock(&hub.adjust) = adjust::load();
     *worker::lock(&hub.chosen) = selection::load();
     let prefs = general::load();
     *worker::lock(&hub.general) = prefs;
+    *worker::lock(&hub.adjust) = adjust::load(prefs.preset);
+    *worker::lock(&hub.keys) = hotkeys::load();
+    cover::load(&hub);
     let (commands, receiver) = mpsc::channel();
     worker::spawn(hub.clone(), receiver);
     usage::spawn(hub.clone());
-    hotkeys(hub.clone(), commands.clone());
+    hotkeys::spawn(hub.clone(), commands.clone());
     let (stop_vcam, vcam_thread) = spawn_vcam(hub.clone());
     let exiting = hub.clone();
 
@@ -298,40 +299,6 @@ fn listen(
             ctx.request_repaint();
         }
     }));
-}
-
-#[expect(unsafe_code, reason = "global hotkeys are Win32")]
-fn hotkeys(hub: Arc<Hub>, commands: mpsc::Sender<worker::Command>) {
-    let spawned = thread::Builder::new()
-        .name("hotkeys".into())
-        .spawn(move || {
-            for key in *b"HF" {
-                let keys = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
-                // SAFETY: with no window the hotkey posts to this thread's queue.
-                let taken = unsafe { RegisterHotKey(None, i32::from(key), keys, u32::from(key)) };
-                if let Err(e) = taken {
-                    let key = char::from(key);
-                    worker::log(&format!("Ctrl+Alt+{key} is taken by another app ({e})"));
-                }
-            }
-            let mut msg = MSG::default();
-            // SAFETY: `msg` is a live MSG for GetMessageW to fill.
-            while unsafe { GetMessageW(&raw mut msg, None, 0, 0) }.0 > 0 {
-                if msg.message != WM_HOTKEY {
-                    continue;
-                }
-                match u8::try_from(msg.wParam.0) {
-                    Ok(b'H') => hub.set_hidden(!hub.hidden()),
-                    Ok(b'F') => {
-                        commands.send(worker::Command::Autofocus).ok();
-                    }
-                    _ => {}
-                }
-            }
-        });
-    if let Err(e) = spawned {
-        worker::log(&format!("no hotkeys ({e})"));
-    }
 }
 
 /// Joins the COM MTA, which the camera and Media Foundation need.
@@ -596,9 +563,13 @@ fn ico() -> Vec<u8> {
 }
 
 fn load_look() -> Look {
+    look_from(&store::read("look.txt").unwrap_or_default())
+}
+
+fn look_from(text: &str) -> Look {
     let mut look = Look::default();
-    let text = store::read("look.txt").unwrap_or_default();
-    for (key, value) in store::numbers(&text) {
+    let mut upside_down = false;
+    for (key, value) in store::numbers(text) {
         match key {
             "framing" => look.framing = value.clamp(0.0, 1.0),
             "sharpen" => look.sharpen = value.clamp(0.0, 1.5),
@@ -611,15 +582,24 @@ fn load_look() -> Look {
                     .unwrap_or(0);
             }
             "fix_pixels" => look.fix_pixels = value != 0.0,
+            "fix_video_pixels" => look.fix_video_pixels = value != 0.0,
             "fit" => look.fit = value != 0.0,
             "smooth" => look.smooth = value != 0.0,
             "mirror" => look.mirror = value != 0.0,
-            "upside_down" => look.upside_down = value != 0.0,
+            "quarters" => look.quarters = (value as u32).min(3),
+            "upside_down" => upside_down = value != 0.0,
             "zoom" => look.zoom = (value as u32).clamp(100, 200),
             "pan" => look.pan = value.clamp(0.0, 1.0),
             "auto_frame" => look.auto_frame = value != 0.0,
             _ => {}
         }
+    }
+    // Settings from before 1.2 flipped the picture top to bottom after the crop. That's a half
+    // turn and a mirror, with the crop on the other side.
+    if upside_down {
+        look.quarters = 2;
+        look.mirror = !look.mirror;
+        (look.pan, look.framing) = (1.0 - look.pan, 1.0 - look.framing);
     }
     look
 }
@@ -627,17 +607,18 @@ fn load_look() -> Look {
 /// Saves the picture settings.
 pub fn save_look(look: Look) {
     let text = format!(
-        "framing={}\nsharpen={}\nvsr_quality={}\nvsr_strength={}\ndenoise={}\nfix_pixels={}\nfit={}\nsmooth={}\nmirror={}\nupside_down={}\nzoom={}\npan={}\nauto_frame={}\n",
+        "framing={}\nsharpen={}\nvsr_quality={}\nvsr_strength={}\ndenoise={}\nfix_pixels={}\nfix_video_pixels={}\nfit={}\nsmooth={}\nmirror={}\nquarters={}\nzoom={}\npan={}\nauto_frame={}\n",
         look.framing,
         look.sharpen,
         look.vsr_quality,
         look.vsr_strength,
         look.denoise,
         u8::from(look.fix_pixels),
+        u8::from(look.fix_video_pixels),
         u8::from(look.fit),
         u8::from(look.smooth),
         u8::from(look.mirror),
-        u8::from(look.upside_down),
+        look.quarters,
         look.zoom,
         look.pan,
         u8::from(look.auto_frame)
@@ -647,6 +628,15 @@ pub fn save_look(look: Look) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_old_upside_down_picture_looks_the_same() {
+        let look = super::look_from("mirror=1\nupside_down=1\npan=0.25\nframing=0\n");
+        assert_eq!((look.quarters, look.mirror), (2, false));
+        assert_eq!((look.pan, look.framing), (0.75, 1.0));
+        assert!(super::look_from("upside_down=1\n").mirror);
+        assert_eq!(super::look_from("upside_down=0\n").quarters, 0);
+    }
+
     /// Rewrite it with `viewfinder.exe --write-icon crates/app/assets/viewfinder.ico`.
     #[test]
     fn built_in_icon_matches_the_mark() {

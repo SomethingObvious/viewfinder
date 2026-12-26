@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use canon::values;
+use capture::{Choice, Vendor};
 use eframe::egui::{
     self, Align2, Context, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, Vec2, ViewportCommand,
 };
@@ -138,11 +139,18 @@ impl Wizard {
         self.card.as_deref().is_some_and(|c| c.contains("RTX"))
     }
 
-    fn steps(&self, status: &Status) -> [Step; 5] {
+    fn steps(&self, status: &Status, chosen: &Choice) -> [Step; 5] {
+        let canon = matches!(
+            chosen,
+            Choice::Ptp {
+                vendor: Vendor::Canon,
+                ..
+            }
+        );
         [
             self.install_step(status),
-            camera_step(status),
-            self.holder_step(status),
+            camera_step(status, chosen),
+            self.holder_step(status, canon),
             dial_step(status),
             self.effects_step(status),
         ]
@@ -189,7 +197,8 @@ impl Wizard {
         step(NAME, Mark::ToDo, text, Some(Fix::Install))
     }
 
-    fn holder_step(&self, status: &Status) -> Step {
+    /// The programs it looks for only ever hold a Canon.
+    fn holder_step(&self, status: &Status, canon: bool) -> Step {
         const NAME: &str = "Other Programs";
         let ready = || {
             step(
@@ -200,10 +209,10 @@ impl Wizard {
             )
         };
         // Canon's background helpers can run without holding anything once Viewfinder has it.
-        if status.camera.is_some() {
+        if status.camera.is_some() && !status.listed {
             return ready();
         }
-        if let Some(&(pid, name)) = self.holders.first() {
+        if let Some(&(pid, name)) = self.holders.first().filter(|_| canon) {
             let text =
                 format!("{name} is open, and only one program can use the camera at a time.");
             let quit = lock(&self.quit).clone();
@@ -219,6 +228,9 @@ impl Wizard {
                 ),
                 _ => step(NAME, Mark::ToDo, text, Some(Fix::Quit(pid, name))),
             };
+        }
+        if status.camera.is_none() && status.problem.as_deref() == Some(capture::mf::TAKEN) {
+            return step(NAME, Mark::ToDo, capture::mf::TAKEN.into(), None);
         }
         if status.camera.is_none() && status.problem.as_deref() == Some(REFUSED) {
             return step(
@@ -356,9 +368,29 @@ impl Wizard {
     }
 }
 
-fn camera_step(status: &Status) -> Step {
+fn camera_step(status: &Status, chosen: &Choice) -> Step {
     const NAME: &str = "Camera";
+    let starting = !(status.live || status.paused || status.hidden);
     match (&status.camera, &status.problem) {
+        (Some(model), _) if status.listed => step(
+            NAME,
+            Mark::Waiting,
+            if status.hidden {
+                format!("Viewfinder opens the {model} once you press Show Camera.")
+            } else if status.paused {
+                format!("Viewfinder opens the {model} once an app needs it or you press Resume.")
+            } else {
+                format!("Viewfinder opens the {model} once an app or its window needs it.")
+            },
+            None,
+        ),
+        // It counts as open before anything has answered.
+        (Some(_), None) if starting && matches!(chosen, Choice::Network(_)) => step(
+            NAME,
+            Mark::Waiting,
+            format!("Connecting to {}.", chosen.label()),
+            None,
+        ),
         (Some(model), _) => step(NAME, Mark::Ready, format!("{model} is connected."), None),
         (None, Some(problem)) => step(NAME, Mark::ToDo, problem.clone(), None),
         (None, None) => step(
@@ -372,7 +404,10 @@ fn camera_step(status: &Status) -> Step {
 
 fn dial_step(status: &Status) -> Step {
     const NAME: &str = "Mode Dial";
-    match (&status.camera, status.mode) {
+    match (
+        status.camera.as_ref().filter(|_| !status.listed),
+        status.mode,
+    ) {
         (None, _) => step(
             NAME,
             Mark::Waiting,
@@ -409,7 +444,7 @@ fn dial_step(status: &Status) -> Step {
 impl App {
     pub(super) fn setup_sheet(&mut self, ui: &mut Ui, area: Rect, status: &Status) {
         self.setup.poll(ui.ctx(), self.persist);
-        let steps = self.setup.steps(status);
+        let steps = self.setup.steps(status, &lock(&self.hub.chosen).clone());
         // Keeps the notes near 80 characters a line.
         let width = (area.width() - 64.0).min(440.0);
         let column = Rect::from_min_size(
@@ -582,7 +617,8 @@ mod tests {
             mode: Some(0x09),
             ..Status::default()
         };
-        let steps = wizard.steps(&status);
+        let canon = Choice::default();
+        let steps = wizard.steps(&status, &canon);
         let marks: Vec<Mark> = steps.iter().map(|s| s.mark).collect();
         assert_eq!(
             marks,
@@ -598,9 +634,14 @@ mod tests {
             ..status.clone()
         };
         assert_eq!(
-            wizard.holder_step(&without_camera).fix,
+            wizard.holder_step(&without_camera, true).fix,
             Some(Fix::Quit(42, "EOS Utility")),
             "a holder only matters while Viewfinder hasn't got the camera"
+        );
+        assert_eq!(
+            wizard.holder_step(&without_camera, false).fix,
+            None,
+            "and never to a webcam"
         );
         wizard.here = false;
         let elsewhere = Status {
@@ -628,10 +669,13 @@ mod tests {
             vsr_available: false,
             ..status
         };
-        let steps = wizard.steps(&Status {
-            vcam: None,
-            ..status
-        });
+        let steps = wizard.steps(
+            &Status {
+                vcam: None,
+                ..status
+            },
+            &canon,
+        );
         let marks: Vec<Mark> = steps.iter().map(|s| s.mark).collect();
         assert_eq!(
             marks,
@@ -646,6 +690,29 @@ mod tests {
     }
 
     #[test]
+    fn being_plugged_in_does_not_mean_viewfinder_has_it() {
+        let mut wizard = Wizard::new();
+        wizard.holders = vec![(42, "EOS Utility")];
+        let listed = Status {
+            camera: Some("Canon EOS REBEL T3".into()),
+            listed: true,
+            ..Status::default()
+        };
+        assert_eq!(
+            wizard.holder_step(&listed, true).fix,
+            Some(Fix::Quit(42, "EOS Utility"))
+        );
+        assert_eq!(camera_step(&listed, &Choice::default()).mark, Mark::Waiting);
+        let hidden = Status {
+            hidden: true,
+            ..listed.clone()
+        };
+        let step = camera_step(&hidden, &Choice::default());
+        assert!(step.text.ends_with("once you press Show Camera."));
+        assert_eq!(dial_step(&listed).mark, Mark::Waiting);
+    }
+
+    #[test]
     fn steps_wait_while_something_runs() {
         let mut wizard = Wizard::new();
         wizard.holders = vec![(42, "EOS Utility")];
@@ -654,7 +721,7 @@ mod tests {
             ..Status::default()
         };
         *lock(&wizard.quit) = Quit::Ending(42);
-        let closing = wizard.holder_step(&status);
+        let closing = wizard.holder_step(&status, true);
         assert_eq!(
             (closing.mark, closing.fix),
             (Mark::Waiting, None),

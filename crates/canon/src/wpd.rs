@@ -2,8 +2,8 @@
 
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Devices::PortableDevices::{
@@ -47,7 +47,7 @@ pub(crate) enum Pull {
 #[derive(Debug)]
 pub struct Wpd {
     pub(crate) device: IPortableDevice,
-    pnp_id: HSTRING,
+    pub(crate) pnp_id: HSTRING,
     client: IPortableDeviceValues,
     landing: Vec<u8>,
 }
@@ -210,37 +210,34 @@ fn operation(cmd: &PROPERTYKEY, op: u16, params: &[u32]) -> Result<IPortableDevi
     Ok(v)
 }
 
-/// The unanswered operation, with when it went in ms since `EPOCH` in the high bits.
-static FLIGHT: AtomicU64 = AtomicU64::new(0);
-static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+/// The unanswered operations, oldest first, with when each went in. Two cameras can be busy at
+/// once, and one thread only ever waits for one answer.
+static FLIGHTS: Mutex<Vec<(ThreadId, u16, Instant)>> = Mutex::new(Vec::new());
+
+fn flights() -> MutexGuard<'static, Vec<(ThreadId, u16, Instant)>> {
+    FLIGHTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 struct Flight;
 
 impl Flight {
     fn start(op: u16) -> Self {
-        let ms = EPOCH.elapsed().as_millis() as u64;
-        FLIGHT.store((ms.max(1) << 16) | u64::from(op), Ordering::Relaxed);
+        flights().push((std::thread::current().id(), op, Instant::now()));
         Self
     }
 }
 
 impl Drop for Flight {
     fn drop(&mut self) {
-        FLIGHT.store(0, Ordering::Relaxed);
+        let mine = std::thread::current().id();
+        flights().retain(|f| f.0 != mine);
     }
 }
 
-/// The operation the camera hasn't answered yet, and how long it's waited.
+/// The operation a camera has gone longest without answering, and for how long.
 #[must_use]
 pub fn waiting() -> Option<(u16, Duration)> {
-    let flight = FLIGHT.load(Ordering::Relaxed);
-    (flight != 0).then(|| {
-        let since = Duration::from_millis(flight >> 16);
-        (
-            (flight & 0xFFFF) as u16,
-            EPOCH.elapsed().saturating_sub(since),
-        )
-    })
+    flights().first().map(|f| (f.1, f.2.elapsed()))
 }
 
 #[expect(unsafe_code, reason = "sending a command is a COM call")]
@@ -341,6 +338,11 @@ fn read_chunk(
 unsafe impl Send for Wpd {}
 
 impl Wpd {
+    pub(crate) fn present(&self) -> bool {
+        let id = self.pnp_id.to_string();
+        device_ids().is_ok_and(|ids| ids.iter().any(|i| i.eq_ignore_ascii_case(&id)))
+    }
+
     /// Opens the device with this `PnP` id from an MTA thread.
     /// # Errors
     /// When the device is gone or another app holds it.

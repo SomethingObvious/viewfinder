@@ -149,6 +149,18 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl Error {
+    /// Whether the body lacks the EOS live view operation, as a `PowerShot` does.
+    #[must_use]
+    pub fn no_live_view(&self) -> bool {
+        *self
+            == Self::Ptp {
+                op: OP_GET_VIEWFINDER_DATA,
+                code: RC_OPERATION_NOT_SUPPORTED,
+            }
+    }
+}
+
 /// Result with this crate's `Error`.
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -235,12 +247,6 @@ fn pick(ids: &[String]) -> Option<&String> {
         .or_else(|| ids.iter().find(|id| has(id, CANON_VID)))
 }
 
-/// Whether a Canon is on and plugged in.
-#[must_use]
-pub fn present() -> bool {
-    wpd::device_ids().is_ok_and(|ids| pick(&ids).is_some())
-}
-
 /// A Canon EOS body on WPD, used only from MTA threads or ones without COM.
 #[derive(Debug)]
 pub struct Camera {
@@ -278,10 +284,28 @@ impl Camera {
     /// # Errors
     /// When no Canon is plugged in, on an STA thread, or when setup fails.
     pub fn open() -> Result<Self> {
-        let mta = Mta::enter()?;
+        Self::open_at(&Self::first()?)
+    }
+
+    /// The WPD `PnP` id of the body [`Camera::open`] would open.
+    /// # Errors
+    /// Fails when there's no Canon, or Windows can't list any.
+    pub fn first() -> Result<String> {
+        let _mta = Mta::enter()?;
         let ids = wpd::device_ids().map_err(wpd_err(0))?;
-        let id = pick(&ids).ok_or(Error::NotFound)?;
-        Self::open_with(id, mta)
+        pick(&ids).cloned().ok_or(Error::NotFound)
+    }
+
+    /// The WPD `PnP` id it was opened by.
+    #[must_use]
+    pub fn id(&self) -> String {
+        self.wpd.pnp_id.to_string()
+    }
+
+    /// Whether Windows still lists this body.
+    #[must_use]
+    pub fn present(&self) -> bool {
+        self.wpd.present()
     }
 
     /// Opens the body with this WPD `PnP` id.

@@ -26,6 +26,8 @@ pub(crate) struct Prefs {
     pub on_top: bool,
     pub battery_warning: bool,
     pub guide: bool,
+    /// Which of the three Adjust presets is in use.
+    pub preset: usize,
     /// The restored window's left, top, right and bottom in desktop pixels.
     pub window: Option<[i32; 4]>,
 }
@@ -38,6 +40,7 @@ impl Default for Prefs {
             on_top: false,
             battery_warning: true,
             guide: false,
+            preset: 0,
             window: None,
         }
     }
@@ -66,6 +69,7 @@ impl Prefs {
                 "on_top" => prefs.on_top = on,
                 "battery_warning" => prefs.battery_warning = on,
                 "guide" => prefs.guide = on,
+                "preset" => prefs.preset = value.parse().ok().filter(|&p| p < 3).unwrap_or(0),
                 "window" => {
                     let sides: Vec<i32> = value.split(',').filter_map(|v| v.parse().ok()).collect();
                     prefs.window = <[i32; 4]>::try_from(sides).ok();
@@ -82,12 +86,13 @@ impl Prefs {
             .map(|[l, t, r, b]| format!("window={l},{t},{r},{b}\n"))
             .unwrap_or_default();
         format!(
-            "pause_after={}\nclose_quits={}\non_top={}\nbattery_warning={}\nguide={}\n{window}",
+            "pause_after={}\nclose_quits={}\non_top={}\nbattery_warning={}\nguide={}\npreset={}\n{window}",
             self.pause_after,
             u8::from(self.close == Close::Quit),
             u8::from(self.on_top),
             u8::from(self.battery_warning),
             u8::from(self.guide),
+            self.preset,
         )
     }
 }
@@ -206,6 +211,7 @@ mod tests {
             on_top: true,
             battery_warning: false,
             guide: true,
+            preset: 2,
             window: Some([-1200, 40, -100, 700]),
         };
         assert_eq!(Prefs::parse(&prefs.text()), prefs);

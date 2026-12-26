@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use capture::Choice;
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Galley, Id, Layout, Painter, Pos2, Rect, Response, Role,
     Sense, Stroke, StrokeKind, TextFormat, TextureHandle, Ui, UiBuilder, Vec2, WidgetInfo,
@@ -56,6 +57,140 @@ struct Stage {
     code: Color32,
     toggle: bool,
     hint: String,
+}
+
+#[derive(Debug)]
+struct Places {
+    preview: Rect,
+    program: Rect,
+    chain: Rect,
+    scopes: Rect,
+}
+
+const GAP: f32 = 14.0;
+const MONITOR_BAR: f32 = 48.0;
+const SCOPES_MIN: f32 = 128.0;
+
+fn strip_under(monitor: Rect) -> Rect {
+    Rect::from_min_size(
+        monitor.left_bottom(),
+        Vec2::new(monitor.width(), MONITOR_BAR),
+    )
+}
+
+fn widescreen(min: Pos2, width: f32) -> Rect {
+    Rect::from_min_size(min, Vec2::new(width, (width * 9.0 / 16.0).round()))
+}
+
+impl Places {
+    /// `None` when the stages would not fit under the preview.
+    fn big_program(area: Rect) -> Option<Self> {
+        const SCOPES_MAX: f32 = 300.0;
+        let least = (area.width() * 0.27).clamp(180.0, 300.0);
+        let width = (area.width() - GAP - least)
+            .min((area.height() - MONITOR_BAR - GAP - SCOPES_MIN) * 16.0 / 9.0)
+            .floor();
+        let side = (area.width() - GAP - width).min(width * 0.6).floor();
+        let left = ((area.width() - width - GAP - side) / 2.0).round();
+        let program = widescreen(area.min + Vec2::new(left, 0.0), width);
+        let preview = widescreen(Pos2::new(program.right() + GAP, area.top()), side);
+        let end = program.bottom() + MONITOR_BAR;
+        let chain = Rect::from_min_max(
+            Pos2::new(preview.left(), preview.bottom() + MONITOR_BAR + 2.0),
+            Pos2::new(preview.right(), end - 2.0),
+        );
+        let scopes = Rect::from_min_max(
+            Pos2::new(program.left(), end + GAP),
+            Pos2::new(preview.right(), area.bottom().min(end + GAP + SCOPES_MAX)),
+        );
+        (chain.height() >= STACK_MIN).then_some(Self {
+            preview,
+            program,
+            chain,
+            scopes,
+        })
+    }
+
+    /// The program across the whole width, for a window snapped to half the screen.
+    fn tall_program(area: Rect) -> Option<Self> {
+        const SCOPES_MAX: f32 = 220.0;
+        let program = widescreen(area.min, area.width().floor());
+        let half = ((program.width() - GAP) / 2.0).floor();
+        let below = program.bottom() + MONITOR_BAR + GAP;
+        let preview = widescreen(Pos2::new(program.left(), below), half);
+        let end = preview.bottom() + MONITOR_BAR;
+        let chain = Rect::from_min_max(
+            Pos2::new(preview.right() + GAP, below),
+            Pos2::new(program.right(), end - 2.0),
+        );
+        let scopes = Rect::from_min_max(
+            Pos2::new(program.left(), end + GAP),
+            Pos2::new(program.right(), area.bottom().min(end + GAP + SCOPES_MAX)),
+        );
+        (scopes.height() >= SCOPES_MIN && chain.height() >= STACK_MIN).then_some(Self {
+            preview,
+            program,
+            chain,
+            scopes,
+        })
+    }
+
+    fn side_by_side(area: Rect) -> Self {
+        const SCOPES_MAX: f32 = 180.0;
+        const CHAIN: f32 = 58.0;
+        let fixed = MONITOR_BAR + GAP + CHAIN + GAP;
+        let mon_w = ((area.width() - GAP) / 2.0)
+            .min((area.height() - fixed - SCOPES_MIN) * 16.0 / 9.0)
+            .floor();
+        let mon_h = (mon_w * 9.0 / 16.0).round();
+        let extra = (area.height() - mon_h - fixed - SCOPES_MAX).clamp(0.0, 10.0);
+        let scopes_h = (area.height() - mon_h - fixed - extra).clamp(SCOPES_MIN, SCOPES_MAX);
+        let total = mon_h + fixed + extra + scopes_h;
+        let width = mon_w * 2.0 + GAP;
+        let origin = Pos2::new(
+            (area.center().x - width / 2.0).round(),
+            area.top() + ((area.height() - total) / 2.0).max(0.0).round(),
+        );
+        let preview = widescreen(origin, mon_w);
+        let chain = Rect::from_min_size(
+            Pos2::new(origin.x, preview.bottom() + MONITOR_BAR + GAP),
+            Vec2::new(width, CHAIN + extra),
+        );
+        Self {
+            preview,
+            program: preview.translate(Vec2::new(mon_w + GAP, 0.0)),
+            chain,
+            scopes: Rect::from_min_size(
+                Pos2::new(origin.x, chain.bottom() + GAP),
+                Vec2::new(width, scopes_h),
+            ),
+        }
+    }
+}
+
+/// Between two stages when they are stacked.
+const ROW_LINK: f32 = 5.0;
+/// Six rows of 25 points and the links between them.
+const STACK_MIN: f32 = 6.0 * 25.0 + 5.0 * ROW_LINK;
+
+/// The six stages from the camera to the apps, in a row or stacked.
+fn stage_boxes(rect: Rect, stacked: bool, link: f32) -> Vec<Rect> {
+    let w = (link.mul_add(-5.0, rect.width()) / 6.0).floor();
+    let h = link.mul_add(-5.0, rect.height()) / 6.0;
+    let y = |n: f32| n.mul_add(h + link, rect.top()).round();
+    (0..6u8)
+        .map(f32::from)
+        .map(|i| {
+            if stacked {
+                Rect::from_x_y_ranges(rect.x_range(), y(i)..=y(i + 1.0) - link)
+            } else {
+                Rect::from_min_size(
+                    rect.min + Vec2::new(i * (w + link), 0.0),
+                    Vec2::new(w, rect.height()),
+                )
+            }
+        })
+        .collect()
 }
 
 impl Bus {
@@ -130,14 +265,14 @@ impl App {
         egui::ScrollArea::vertical().show(&mut settings, |ui| {
             ui.add_space(8.0);
             self.camera_row(ui, status);
-            self.hide_row(ui, status);
+            self.send_row(ui, status);
             self.processing_section(ui, status, look);
             self.picture_section(ui, look);
             self.exposure_section(ui, status);
-            self.adjust_section(ui, status, look);
+            self.adjust_section(ui, status);
             self.colour_and_focus(ui, status);
             diagnostics(ui, status);
-            self.general_section(ui, look);
+            self.general_section(ui, status, look);
             ui.add_space(14.0);
             // egui leaves a control Tab moved to wherever it is, so the panel follows it.
             if let Some(r) = ui
@@ -154,47 +289,28 @@ impl App {
 
     fn mixer(&mut self, ui: &mut Ui, status: &Status, look: &mut Look) {
         let area = ui.available_rect_before_wrap();
-        let (gap, bar_h, scopes_min, scopes_max) = (14.0, 48.0, 128.0, 180.0);
-        let fixed = bar_h + gap + 58.0 + gap;
-        let mon_w = ((area.width() - gap) / 2.0)
-            .min((area.height() - fixed - scopes_min) * 16.0 / 9.0)
-            .floor();
-        let mon_h = (mon_w * 9.0 / 16.0).round();
-        let chain_h = 58.0 + (area.height() - mon_h - fixed - scopes_max).clamp(0.0, 10.0);
-        let scopes_h =
-            (area.height() - mon_h - fixed - (chain_h - 58.0)).clamp(scopes_min, scopes_max);
-        let total = mon_h + fixed + (chain_h - 58.0) + scopes_h;
-        let width = mon_w * 2.0 + gap;
-        let origin = Pos2::new(
-            (area.center().x - width / 2.0).round(),
-            area.top() + ((area.height() - total) / 2.0).max(0.0).round(),
-        );
-
-        let preview = Rect::from_min_size(origin, Vec2::new(mon_w, mon_h));
-        let program = preview.translate(Vec2::new(mon_w + gap, 0.0));
-        let preview_bar = Rect::from_min_size(preview.left_bottom(), Vec2::new(mon_w, bar_h));
-        let program_bar = Rect::from_min_size(program.left_bottom(), Vec2::new(mon_w, bar_h));
-        let chain = Rect::from_min_size(
-            Pos2::new(origin.x, preview_bar.bottom() + gap),
-            Vec2::new(width, chain_h),
-        );
-        let scopes = Rect::from_min_size(
-            Pos2::new(origin.x, chain.bottom() + gap),
-            Vec2::new(width, scopes_h),
-        );
-
+        let big = Places::big_program(area).or_else(|| Places::tall_program(area));
+        let program_first = big.is_some();
+        let at = big.unwrap_or_else(|| Places::side_by_side(area));
         let on_air = status.consumer.is_some() && !status.hidden;
-        for mat in [preview, program] {
+        for mat in [at.preview, at.program] {
             ui.painter().rect_filled(mat, 0, MAT);
         }
 
-        let (comparing, now) = self.preview_strip(ui, preview_bar, status);
-        self.program_strip(ui, program_bar, status);
-        self.preview_glass(ui, preview, status, comparing && status.live);
-        self.program_glass(ui, program, status, on_air);
+        // Tab takes these in the order they are made.
+        if program_first {
+            self.program_strip(ui, strip_under(at.program), status);
+            self.program_glass(ui, at.program, status, on_air);
+        }
+        let (comparing, now) = self.preview_strip(ui, strip_under(at.preview), status);
+        self.preview_glass(ui, at.preview, status, comparing && status.live);
+        if !program_first {
+            self.program_strip(ui, strip_under(at.program), status);
+            self.program_glass(ui, at.program, status, on_air);
+        }
         let p = ui.painter();
         let t = finish::lit(p, Id::unique("program on air"), on_air);
-        for (mat, colour) in [(preview, RULE), (program, RULE.lerp_to_gamma(RED, t))] {
+        for (mat, colour) in [(at.preview, RULE), (at.program, RULE.lerp_to_gamma(RED, t))] {
             p.rect_stroke(
                 mat,
                 0,
@@ -203,19 +319,11 @@ impl App {
             );
         }
 
-        self.chain(ui, chain, status, look);
-        let half = (width - gap) / 2.0;
-        let card = Rect::from_min_size(
-            scopes.min + Vec2::new(half + gap, 0.0),
-            Vec2::new(half, scopes_h),
-        );
-        self.scopes(
-            ui,
-            status,
-            Rect::from_min_size(scopes.min, Vec2::new(half, scopes_h)),
-            card,
-            now,
-        );
+        self.chain(ui, at.chain, status, look, program_first);
+        let half = Vec2::new((at.scopes.width() - GAP) / 2.0, at.scopes.height());
+        let meter = Rect::from_min_size(at.scopes.min, half);
+        let card = meter.translate(Vec2::new(half.x + GAP, 0.0));
+        self.scopes(ui, status, meter, card, now);
     }
 
     fn preview_strip(&mut self, ui: &mut Ui, bar: Rect, status: &Status) -> (bool, f64) {
@@ -256,7 +364,11 @@ impl App {
             );
             finish::code(p, block, if on_air { RED } else { EDGE }, on_air);
             (
-                ["What Apps Get", "To Apps"],
+                if status.frozen && !status.hidden {
+                    ["Frozen", "Frozen"]
+                } else {
+                    ["What Apps Get", "To Apps"]
+                },
                 text_room - used.width() - 30.0,
             )
         });
@@ -294,11 +406,48 @@ impl App {
         );
     }
 
+    /// What to say where the picture would be.
+    fn waiting(&self, status: &Status) -> (&'static str, String) {
+        let problem = status.problem.clone().unwrap_or_default();
+        match (&status.camera, status.live, status.resting) {
+            (_, _, true) => ("The Camera Is Resting", problem),
+            _ if status.refused => ("Couldn't Sign In to the Camera", problem),
+            (Some(_), false, _) if status.paused => (
+                "Live View Paused",
+                format!(
+                    "No app used the camera for {}, so live view stopped to save the camera's battery and keep it cool. It starts again when an app opens it.",
+                    minutes(lock(&self.hub.general).pause_after)
+                ),
+            ),
+            (None, _, _) => {
+                let why = if problem.is_empty() {
+                    "Turn the camera on and plug it in over USB. Live view starts by itself."
+                } else {
+                    &problem
+                };
+                ("Looking for the Camera", why.to_owned())
+            }
+            (Some(_), false, _) if !problem.is_empty() => ("Can't Start Live View", problem),
+            (Some(_), false, _) => (
+                "Starting Live View",
+                match &*lock(&self.hub.chosen) {
+                    Choice::Ptp { .. } => "The first frame takes about a second.",
+                    Choice::Video { .. } => "A capture card sends nothing until it has a signal.",
+                    Choice::Network(_) => "Waiting for the camera to answer.",
+                }
+                .into(),
+            ),
+            (Some(_), true, _) if problem.is_empty() => ("Waiting for the First Frame", problem),
+            (Some(_), true, _) => ("Can't Show the Picture", problem),
+        }
+    }
+
     fn program_glass(&self, ui: &mut Ui, program_glass: Rect, status: &Status, on_air: bool) {
         let on_air = if on_air { "On Air" } else { "Off Air" };
         let program = ui.interact(program_glass, Id::unique("program glass"), Sense::hover());
         if status.hidden {
-            let detail = "Apps get a dark card saying the camera is hidden. Live view is off so the camera cools.";
+            let shown = self.hidden_shows();
+            let detail = &format!("Apps get {shown}. Live view is off so the camera cools.");
             readout(&program, || {
                 format!("Program: {on_air}, Camera Hidden. {detail}")
             });
@@ -314,34 +463,14 @@ impl App {
             return;
         }
 
-        if status.live && self.texture.is_some() {
-            readout(&program, || format!("Program: {on_air}, what apps get"));
+        if self.hub.pictured() && self.texture.is_some() {
+            readout(&program, || {
+                let frozen = if status.frozen { ", frozen" } else { "" };
+                format!("Program: {on_air}, what apps get{frozen}")
+            });
             self.picture(ui, program_glass, status);
         } else {
-            let problem = status.problem.clone().unwrap_or_default();
-            let (title, detail) = match (&status.camera, status.live, status.resting) {
-                (_, _, true) => ("The Camera Is Cooling Down", problem),
-                (Some(_), false, _) if status.paused => (
-                    "Live View Paused",
-                    format!(
-                        "No app used the camera for {}, so live view stopped to save the T3's battery and keep it cool. It starts again when an app opens it.",
-                        minutes(lock(&self.hub.general).pause_after)
-                    ),
-                ),
-                (None, _, _) => {
-                    let why = if problem.is_empty() {
-                        "Turn the T3 on and plug it in over USB. Live view starts by itself."
-                    } else {
-                        &problem
-                    };
-                    ("Looking for the Camera", why.to_owned())
-                }
-                (Some(_), false, _) => (
-                    "Starting Live View",
-                    "The mirror flips up and the first frame takes about a second.".into(),
-                ),
-                (Some(_), true, _) => ("Waiting for the First Frame", String::new()),
-            };
+            let (title, detail) = self.waiting(status);
             readout(&program, || {
                 if detail.is_empty() {
                     format!("Program: {on_air}, {title}")
@@ -357,7 +486,7 @@ impl App {
                 if status.paused {
                     Some("Resume")
                 } else {
-                    status.resting.then_some("Try Again Now")
+                    (status.resting || status.refused).then_some("Try Again Now")
                 },
             ) {
                 self.send(Command::Retry);
@@ -426,16 +555,26 @@ impl App {
         );
     }
 
-    fn chain(&mut self, ui: &Ui, rect: Rect, status: &Status, look: &mut Look) {
-        let link = if rect.width() < 640.0 { 6.0 } else { 12.0 };
-        let w = ((rect.width() - link * 5.0) / 6.0).floor();
+    fn chain(&mut self, ui: &Ui, rect: Rect, status: &Status, look: &mut Look, stacked: bool) {
+        let body = self.on_body();
+        let link = match (stacked, rect.width() < 640.0) {
+            (true, _) => ROW_LINK,
+            (false, true) => 6.0,
+            (false, false) => 12.0,
+        };
+        let boxes = stage_boxes(rect, stacked, link);
+        let w = boxes.first().map_or(0.0, Rect::width);
         let short = w < 100.0;
-        let face = Face::fit(ui, w);
+        let face = if stacked {
+            Face::fit(ui, w * 0.55)
+        } else {
+            Face::fit(ui, w)
+        };
         let camera = camera_stage(status, short);
         let repair = switch(
             "Repair",
             REPAIR,
-            look.fix_pixels,
+            *look.repair(body),
             match status.stuck {
                 0 => "None Yet".into(),
                 1 => "1 Pixel".into(),
@@ -447,31 +586,14 @@ impl App {
         let output = output_stage(status, short);
         let stages = [camera, repair, denoise, super_res, smooth, output];
 
-        let boxes: Vec<Rect> = (0..6)
-            .map(|i| {
-                Rect::from_min_size(
-                    rect.min + Vec2::new(i as f32 * (w + link), 0.0),
-                    Vec2::new(w, rect.height()),
-                )
-            })
-            .collect();
         let mut lit = [0.0; 6];
         for (i, ((s, r), slot)) in stages.iter().zip(&boxes).zip(&mut lit).enumerate() {
-            let (response, t) = stage(ui, *r, s, face);
+            let (response, t) = stage(ui, *r, s, face, stacked);
             *slot = t;
             if response.clicked() {
                 match i {
-                    1 => look.fix_pixels = !look.fix_pixels,
-                    2 => flip(
-                        &mut look.denoise,
-                        &mut self.bus.denoise,
-                        Look::default().denoise,
-                    ),
-                    3 => flip(
-                        &mut look.vsr_quality,
-                        &mut self.bus.vsr,
-                        Look::default().vsr_quality,
-                    ),
+                    1 => *look.repair(body) ^= true,
+                    2 | 3 => self.bus.press(i == 2, look),
                     4 => look.smooth = !look.smooth,
                     _ => {}
                 }
@@ -484,14 +606,20 @@ impl App {
             .enumerate()
         {
             let cut = next.state == State::Fault || (i == 0 && prev.state == State::Fault);
-            connector(
-                ui.painter(),
-                left.right(),
-                right.left(),
-                rect.center().y,
-                cut,
-                here.min(*there),
-            );
+            let t = here.min(*there);
+            if stacked {
+                let colour = if cut {
+                    WARN
+                } else {
+                    EDGE.lerp_to_gamma(INK, t)
+                };
+                let x = left.left() + 14.0;
+                let run = Rect::from_x_y_ranges(x..=x + 2.0, left.bottom()..=right.top());
+                ui.painter().rect_filled(run, 0, colour);
+            } else {
+                let y = rect.center().y;
+                connector(ui.painter(), left.right(), right.left(), y, cut, t);
+            }
         }
     }
 }
@@ -538,19 +666,19 @@ fn camera_stage(status: &Status, short: bool) -> Stage {
     match (&status.camera, &status.problem) {
         (None, problem) => Stage {
             name: "Camera",
-            detail: "Not Found".into(),
+            detail: says(short, "Not Connected", "None"),
             state: State::Fault,
             code: DECODE,
             toggle: false,
             hint: problem
                 .clone()
-                .unwrap_or_else(|| "Turn the T3 on and plug it in over USB.".into()),
+                .unwrap_or_else(|| "Turn the camera on and plug it in over USB.".into()),
         },
         (Some(model), problem) => Stage {
             name: "Camera",
             detail: match (status.live, status.resting) {
                 (true, _) => format!("{:.1} fps", status.fps),
-                (false, true) => says(short, "Cooling Down", "Cooling"),
+                (false, true) => "Resting".into(),
                 (false, false) if status.hidden => "Hidden".into(),
                 (false, false) if status.paused => "Paused".into(),
                 (false, false) => "Off".into(),
@@ -580,14 +708,21 @@ fn gpu_stages(status: &Status, look: &Look, short: bool) -> [Stage; 3] {
         fault(name, &says(short, "Unavailable", "No GPU"), why, false)
     };
     let (denoise, super_res) = if gpu {
+        // The same pass does both, and only runs with Super Resolution on.
+        let mut denoise = switch(
+            "Denoise",
+            GPU,
+            look.denoise > 0 && look.vsr_quality > 0,
+            level(look.denoise, &denoise_levels),
+            "NVIDIA noise reduction, before upscaling",
+        );
+        if look.denoise > 0 && look.vsr_quality == 0 {
+            denoise.detail = says(short, "Needs Super Res", "Off");
+            denoise.hint =
+                "Noise reduction only runs while Super Res is on. Press to turn both on.".into();
+        }
         (
-            switch(
-                "Denoise",
-                GPU,
-                look.denoise > 0,
-                level(look.denoise, &denoise_levels),
-                "NVIDIA noise reduction, before upscaling",
-            ),
+            denoise,
             switch(
                 "Super Res",
                 GPU,
@@ -599,26 +734,17 @@ fn gpu_stages(status: &Status, look: &Look, short: bool) -> [Stage; 3] {
     } else {
         (unavailable("Denoise"), unavailable("Super Res"))
     };
-    let smooth = match (gpu, look.smooth) {
-        (false, _) => unavailable("Smooth"),
-        (true, true) if look.vsr_quality == 0 => fault(
-            "Smooth",
-            &says(short, "Needs Super Res", "Needs SR"),
-            "Smooth Motion needs Super Resolution on.".into(),
-            true,
-        ),
-        (true, on) => switch(
-            "Smooth",
-            GPU,
-            on,
-            if status.smoothing {
-                says(short, "Pacing 30 fps", "30 fps")
-            } else {
-                "Ready".into()
-            },
-            "Paces apps at an even 30 fps, showing the last frame again when the camera misses one. Adds about 70 ms of delay.",
-        ),
-    };
+    let smooth = switch(
+        "Smooth",
+        GPU,
+        look.smooth,
+        if status.smoothing {
+            says(short, "Pacing 30 fps", "30 fps")
+        } else {
+            "Ready".into()
+        },
+        "Paces apps at an even 30 fps, showing the last frame again when the camera misses one. Adds about 70 ms of delay, or a little over two camera frames below 30 fps.",
+    );
     [denoise, super_res, smooth]
 }
 
@@ -728,6 +854,20 @@ fn notice(ui: &mut Ui, rect: Rect, title: &str, detail: &str, button: Option<&st
     primary(&mut child, text).clicked()
 }
 
+impl Bus {
+    /// Denoise only runs along with Super Res, so turning it on turns both on.
+    fn press(&mut self, denoise: bool, look: &mut Look) {
+        let usual = Look::default();
+        let lit = look.denoise > 0 && look.vsr_quality > 0;
+        if !denoise || look.vsr_quality == 0 {
+            flip(&mut look.vsr_quality, &mut self.vsr, usual.vsr_quality);
+        }
+        if denoise && (lit || look.denoise == 0) {
+            flip(&mut look.denoise, &mut self.denoise, usual.denoise);
+        }
+    }
+}
+
 /// Switches a level off, or back on at the level it had.
 const fn flip(value: &mut u32, last: &mut u32, default: u32) {
     if *value > 0 {
@@ -832,7 +972,7 @@ impl Face {
     }
 }
 
-fn stage(ui: &Ui, rect: Rect, s: &Stage, face: Face) -> (Response, f32) {
+fn stage(ui: &Ui, rect: Rect, s: &Stage, face: Face, stacked: bool) -> (Response, f32) {
     let sense = if s.toggle {
         Sense::click()
     } else {
@@ -866,8 +1006,41 @@ fn stage(ui: &Ui, rect: Rect, s: &Stage, face: Face) -> (Response, f32) {
     if r.has_focus() {
         finish::focus_ring(painter, rect);
     }
-    stage_face(ui, rect, s, face, ink);
+    if stacked {
+        stage_line(ui, rect, s, face, ink);
+    } else {
+        stage_face(ui, rect, s, face, ink);
+    }
     (r, t)
+}
+
+fn stage_mark(p: &Painter, block: Rect, s: &Stage) {
+    match s.state {
+        State::Fault => finish::warning(p, block.center(), WARN),
+        State::On => finish::code(p, block, s.code, true),
+        State::Off => finish::code(p, block, UNKNOWN, false),
+    }
+}
+
+/// The name and the reading on one line, for stages stacked under each other.
+fn stage_line(ui: &Ui, rect: Rect, s: &Stage, face: Face, ink: Color32) {
+    const PAD: f32 = 10.0;
+    let p = ui.painter();
+    let mid = rect.center().y;
+    let left = rect.left() + PAD;
+    let block = Rect::from_center_size(Pos2::new(left + 5.0, mid), Vec2::splat(10.0));
+    stage_mark(p, block, s);
+    let name = finish::place(
+        p,
+        Pos2::new(left + Face::BLOCK, mid),
+        Align2::LEFT_CENTER,
+        p.layout_job(face.job(s.name, ink)),
+        ink,
+    );
+    let right = rect.right() - PAD;
+    let room = right - name.right() - 8.0;
+    let detail = clipped(ui, &s.detail, FontId::proportional(13.0), ink, room);
+    finish::place(p, Pos2::new(right, mid), Align2::RIGHT_CENTER, detail, ink);
 }
 
 fn stage_face(ui: &Ui, rect: Rect, s: &Stage, face: Face, ink: Color32) {
@@ -883,11 +1056,7 @@ fn stage_face(ui: &Ui, rect: Rect, s: &Stage, face: Face, ink: Color32) {
             Vec2::splat(10.0),
         )
     };
-    match s.state {
-        State::Fault => finish::warning(painter, block.center(), WARN),
-        State::On => finish::code(painter, block, s.code, true),
-        State::Off => finish::code(painter, block, UNKNOWN, false),
-    }
+    stage_mark(painter, block, s);
     let galley = painter.layout_job(face.job(s.name, ink));
     finish::place(
         painter,
@@ -1287,13 +1456,43 @@ mod tests {
 
     use std::sync::atomic::Ordering;
 
-    use eframe::egui::{Event, Key, Modifiers, PointerButton, TextureHandle, Vec2};
+    use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, TextureHandle, Vec2};
     use egui_kittest::kittest::Queryable;
     use shared::{Format, NV12};
 
     use super::super::{App, style};
+    use super::Places;
     use crate::pipeline::Look;
     use crate::worker::{Hub, lock};
+
+    #[test]
+    fn every_window_size_keeps_the_parts_apart_and_inside() {
+        for w in (490..3500).step_by(37) {
+            for h in (400..2100).step_by(31) {
+                let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(w as f32, h as f32));
+                for (big, at) in [
+                    (true, Places::big_program(area)),
+                    (true, Places::tall_program(area)),
+                    (false, Some(Places::side_by_side(area))),
+                ] {
+                    let Some(at) = at else { continue };
+                    let parts = [at.program, at.preview, at.chain, at.scopes];
+                    for (i, a) in parts.iter().enumerate() {
+                        assert!(a.is_positive(), "{area:?} {at:?}");
+                        assert!(
+                            !big || area.expand(0.5).contains_rect(*a),
+                            "{area:?} {at:?}"
+                        );
+                        for b in parts.iter().skip(i + 1) {
+                            assert!(!a.shrink(0.5).intersects(*b), "{area:?} {at:?}");
+                        }
+                    }
+                    let twin = Places::side_by_side(area).program;
+                    assert!(!big || at.program.width() > twin.width(), "{area:?} {at:?}");
+                }
+            }
+        }
+    }
 
     fn frame(hub: &Hub, original: bool) {
         let (width, height) = (320usize, 180usize);
@@ -1409,6 +1608,21 @@ mod tests {
             harness.step();
         }
         assert!(hub.compare.load(Ordering::Relaxed), "still held after 3 s");
+    }
+
+    #[test]
+    fn denoise_brings_super_res_with_it() {
+        let mut bus = super::Bus::default();
+        let mut look = Look::default();
+        let mut press = |denoise| {
+            bus.press(denoise, &mut look);
+            (look.denoise, look.vsr_quality)
+        };
+        assert_eq!(press(false), (10, 0));
+        assert_eq!(press(true), (10, 3));
+        assert_eq!(press(true), (0, 3));
+        assert_eq!(press(false), (0, 0));
+        assert_eq!(press(true), (10, 3));
     }
 
     #[test]

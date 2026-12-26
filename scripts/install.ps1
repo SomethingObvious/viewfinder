@@ -66,6 +66,8 @@ if ($Uninstall) {
     Remove-Item $dest, $old -Recurse -ErrorAction SilentlyContinue
     # NVIDIA's Video Effects, where Setup in the app downloads them.
     if ($userDir) { Remove-Item -LiteralPath (Join-Path $userDir 'AppData\Local\Viewfinder\vfx') -Recurse -ErrorAction SilentlyContinue }
+    # A copy of whatever they picked for Hidden, which could be a photo of anything.
+    if ($userDir) { Remove-Item -LiteralPath (Join-Path $userDir 'AppData\Roaming\Viewfinder\hidden.png'), (Join-Path $userDir 'AppData\Roaming\Viewfinder\hidden.part') -ErrorAction SilentlyContinue }
     'Viewfinder is uninstalled.'
     return
 }

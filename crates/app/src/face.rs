@@ -11,8 +11,11 @@ use windows::Security::Cryptography::CryptographicBuffer;
 
 use crate::worker::{lock, log};
 
-const EVERY: Duration = Duration::from_millis(500);
-const FRESH: Duration = Duration::from_secs(1);
+const EVERY: Duration = Duration::from_millis(200);
+const FRESH: Duration = Duration::from_millis(1500);
+/// Long enough for a missed look or two, and short enough that Always Focus doesn't take the wall
+/// behind someone who just left for a blurred face.
+const NOW: Duration = Duration::from_millis(500);
 /// Still finds a face across a room.
 const WIDTH: usize = 480;
 
@@ -42,7 +45,7 @@ pub(crate) struct Finder {
 }
 
 impl Finder {
-    pub(crate) fn look(&mut self, pixels: &[u8], width: usize, rgb: bool) {
+    pub(crate) fn look(&mut self, pixels: &[u8], width: usize) {
         if width == 0 || self.sent.is_some_and(|t| t.elapsed() < EVERY) {
             return;
         }
@@ -58,12 +61,7 @@ impl Finder {
                     .iter()
                     .step_by(scale)
                     .map(|&[r, g, b]| {
-                        if rgb {
-                            ((u32::from(r) * 77 + u32::from(g) * 150 + u32::from(b) * 29) >> 8)
-                                as u8
-                        } else {
-                            r
-                        }
+                        ((u32::from(r) * 77 + u32::from(g) * 150 + u32::from(b) * 29) >> 8) as u8
                     }),
             );
         }
@@ -81,8 +79,17 @@ impl Finder {
     }
 
     pub(crate) fn face(&self) -> Option<Face> {
+        self.within(FRESH)
+    }
+
+    /// The face, if it's still there.
+    pub(crate) fn face_now(&self) -> Option<Face> {
+        self.within(NOW)
+    }
+
+    fn within(&self, age: Duration) -> Option<Face> {
         lock(&self.found)
-            .filter(|(t, _)| t.elapsed() < FRESH)
+            .filter(|(t, _)| t.elapsed() < age)
             .map(|(_, f)| f)
     }
 }
@@ -101,11 +108,15 @@ fn start(found: Found) -> SyncSender<Grey> {
                     ));
                 }
             };
+            let mut told = false;
             for frame in frames {
                 match detect(&detector, &frame) {
                     Ok(Some(f)) => *lock(&found) = Some((Instant::now(), f)),
-                    Ok(None) => {}
-                    Err(e) => return log(&format!("the face detector stopped ({e})")),
+                    Err(e) if !told => {
+                        told = true;
+                        log(&format!("the face detector failed on a frame ({e})"));
+                    }
+                    Ok(None) | Err(_) => {}
                 }
             }
         })

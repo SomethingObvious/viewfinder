@@ -375,7 +375,8 @@ impl IMFSampleAllocatorControl_Impl for Source_Impl {
             if id != 0 {
                 return Err(MF_E_INVALIDSTREAMNUMBER.into());
             }
-            self.stream.set_allocator(allocator.ok()?.cast()?)
+            let allocator = allocator.as_ref().map(Interface::cast).transpose()?;
+            self.stream.set_allocator(allocator)
         })
     }
 

@@ -32,19 +32,15 @@ const FLICKER_FREE: [u32; 4] = [0x60, 0x63, 0x68, 0x70];
 pub(crate) static LINEAR: LazyLock<[f32; 256]> =
     LazyLock::new(|| std::array::from_fn(|c| (c as f32 / 255.0).powf(2.2).log2().max(FLOOR)));
 
-/// Samples every 8th pixel of every 8th row. `pixels` is RGB, or YCbCr with luma first.
-pub(crate) fn brightness(pixels: &[u8], width: usize, rgb: bool) -> f32 {
+/// Samples every 8th pixel of every 8th row. `pixels` is RGB.
+pub(crate) fn brightness(pixels: &[u8], width: usize) -> f32 {
     if width == 0 {
         return FLOOR;
     }
     let (mut sum, mut n) = (0.0f64, 0u32);
     for row in pixels.chunks_exact(width * 3).step_by(8) {
         for px in row.as_chunks::<3>().0.iter().step_by(8) {
-            let y = if rgb {
-                (u32::from(px[0]) * 54 + u32::from(px[1]) * 183 + u32::from(px[2]) * 19) >> 8
-            } else {
-                u32::from(px[0])
-            };
+            let y = (u32::from(px[0]) * 54 + u32::from(px[1]) * 183 + u32::from(px[2]) * 19) >> 8;
             sum += f64::from(LINEAR.get(y as usize).copied().unwrap_or(FLOOR));
             n += 1;
         }
@@ -488,10 +484,9 @@ mod tests {
     #[test]
     fn brightness_of_mid_grey() {
         let grey = vec![118u8; 64 * 16 * 3];
-        let b = brightness(&grey, 64, true);
+        let b = brightness(&grey, 64);
         assert!((b - -2.44).abs() < 0.05, "{b}");
-        assert!((brightness(&grey, 64, false) - b).abs() < 0.05);
-        let black = brightness(&vec![0u8; 64 * 16 * 3], 64, true);
+        let black = brightness(&vec![0u8; 64 * 16 * 3], 64);
         assert_eq!(black.to_bits(), FLOOR.to_bits(), "{black}");
     }
 }

@@ -2,7 +2,7 @@
 //! which keeps the mirror down, the sensor cool and the battery full the rest of the time.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -11,11 +11,12 @@ use std::time::{Duration, Instant};
 use canon::{Camera, Frame, Prop};
 use shared::{Format, Shared};
 
+use crate::cover::Cover;
 use crate::exposure::{self, Steady};
 use crate::face;
 use crate::focus::{self, Search, Watch};
 use crate::pipeline::{GPU, Look, OUTPUT, Pipeline, crop_size, preview_output};
-use crate::{autoframe, general, white};
+use crate::{autoframe, general, selection, white};
 use windows::Win32::Media::MediaFoundation::MFGetSystemTime;
 
 /// So switching apps doesn't flap the mirror.
@@ -38,9 +39,16 @@ const EASE: f32 = 0.04;
 /// How much cooler than skin's target the middle of Warmth sits, where it looked right live.
 const COOLER: f32 = 0.05;
 const SAVE_SHOWN: Duration = Duration::from_secs(10);
-/// The face finder looks twice a second and takes a moment to start.
+/// The face finder takes a moment to start.
 const FACE_WAIT: Duration = Duration::from_millis(1500);
+/// How long live view runs before Frozen takes hold.
+const FREEZE_AFTER: Duration = Duration::from_secs(1);
 const SHOW_AFTER: Duration = Duration::from_secs(2);
+/// How long a webcam's controls stay still before they're read back and saved, which holds up
+/// the picture.
+const CONTROLS_SETTLE: Duration = Duration::from_millis(400);
+/// How many times in a row a search can lose the face before it waits to be asked.
+const FACELESS: u32 = 3;
 const ASLEEP: &str = "Can't find the camera. Turn it on, or half-press the shutter if it's asleep.";
 pub(crate) const REFUSED: &str = "The camera is there but won't connect. Trying again.";
 
@@ -62,6 +70,15 @@ fn plain(e: &canon::Error) -> String {
     }
     .to_owned()
 }
+
+/// Only this kind of error is worded for the window.
+fn sentence(e: &capture::Error) -> Option<String> {
+    match e {
+        capture::Error::Unsupported(why) | capture::Error::Login(why) => Some(why.clone()),
+        _ => None,
+    }
+}
+
 const MODE_M: u32 = 3;
 const FOCUS_MF: u32 = 3;
 const PREVIEW: Format = Format {
@@ -70,14 +87,16 @@ const PREVIEW: Format = Format {
     fourcc: shared::NV12,
 };
 
-#[expect(
-    variant_size_differences,
-    reason = "a few commands a second, so a boxed property set would cost more than it saves"
-)]
 pub(crate) enum Command {
     Set(Prop, u32),
     Autofocus,
     Focus(i8),
+    /// One of the camera's own controls, its value, and whether the camera picks it. No value
+    /// keeps the one it's at, which a click on Manual does.
+    Control(u32, Option<i64>, bool),
+    /// Puts all of those back as the camera starts with them. One that isn't open gets this from
+    /// its mark in `selection`.
+    ResetControls,
     Retry,
 }
 
@@ -95,10 +114,14 @@ pub(crate) struct Setting {
 )]
 pub(crate) struct Status {
     pub camera: Option<String>,
+    /// `camera` is plugged in or picked, but hasn't been opened since.
+    pub listed: bool,
     pub problem: Option<String>,
     pub live: bool,
     pub fps: f32,
     pub consumer: Option<Format>,
+    /// It takes none of the EOS controls, which goes for some Canons too.
+    pub not_eos: bool,
     pub battery: Option<u32>,
     pub mode: Option<u32>,
     pub settings: Vec<Setting>,
@@ -106,6 +129,8 @@ pub(crate) struct Status {
     pub vsr_available: bool,
     pub vsr_problem: Option<String>,
     pub resting: bool,
+    /// The camera turned its login down, and isn't asked again until someone says so.
+    pub refused: bool,
     pub paused: bool,
     pub frame_ms: f32,
     /// Decode, pixel repair, the GPU and output.
@@ -119,6 +144,15 @@ pub(crate) struct Status {
     pub light: Option<u32>,
     pub white_unseen: bool,
     pub hidden: bool,
+    pub frozen: bool,
+    /// How the last photo went, with the reason if it wasn't saved.
+    pub photo: Option<Result<(), String>>,
+    /// Why the picture picked for Hidden wasn't used or saved.
+    pub cover_problem: Option<String>,
+    /// The hotkeys another app got to first.
+    pub keys_taken: [bool; 4],
+    /// What a webcam lets apps change.
+    pub controls: Vec<capture::Control>,
 }
 
 impl Status {
@@ -202,17 +236,37 @@ pub(crate) struct Hub {
     pub(crate) chosen: Mutex<capture::Choice>,
     pub(crate) general: Mutex<general::Prefs>,
     pub(crate) adjust: Mutex<crate::adjust::Adjust>,
-    pub(crate) want_auto: AtomicBool,
+    /// When Auto was pressed, until it sets the sliders. Taken with `adjust` locked, so it can't
+    /// land on sliders that were loaded after the press.
+    auto_asked: Mutex<Option<Instant>>,
     /// Never saved, so each start shows the camera.
     hidden: AtomicBool,
+    /// Shown to apps while hidden, instead of the plain card.
+    pub(crate) cover: Mutex<Option<Arc<Cover>>>,
+    /// Held while `cover` and its saved copy change together.
+    pub(crate) cover_turn: Mutex<crate::cover::Turn>,
+    /// Never saved either.
+    frozen: AtomicBool,
+    want_photo: AtomicBool,
+    pub(crate) keys: Mutex<crate::hotkeys::Keys>,
     measure: Mutex<Measure>,
     post_white: Mutex<Option<white::Cast>>,
     consumer_active: AtomicBool,
+    /// An app is reading, or only stopped for a moment.
+    in_call: AtomicBool,
     paused: AtomicBool,
     quit: AtomicBool,
     released: AtomicBool,
     /// The newest frame, whether it's new, its number and its format.
     mailbox: Mutex<(Vec<u8>, bool, u64, capture::Format)>,
+    /// Frozen has a picture to hold on to.
+    held: AtomicBool,
+    /// Frozen is on but has none yet, so apps get nothing.
+    waiting: AtomicBool,
+    /// The number of the last frame from an earlier call or camera.
+    stale: AtomicU64,
+    /// When the first picture came since live view last started.
+    started: Mutex<Option<Instant>>,
     mail: Condvar,
     repaint: Mutex<Option<Repaint>>,
 }
@@ -232,15 +286,25 @@ impl Hub {
             chosen: Mutex::default(),
             general: Mutex::default(),
             adjust: Mutex::default(),
-            want_auto: AtomicBool::new(false),
+            auto_asked: Mutex::new(None),
             hidden: AtomicBool::new(false),
+            cover: Mutex::new(None),
+            cover_turn: Mutex::default(),
+            frozen: AtomicBool::new(false),
+            held: AtomicBool::new(false),
+            waiting: AtomicBool::new(false),
+            want_photo: AtomicBool::new(false),
+            keys: Mutex::new(crate::hotkeys::defaults()),
             measure: Mutex::default(),
             post_white: Mutex::new(None),
             consumer_active: AtomicBool::new(false),
+            in_call: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             quit: AtomicBool::new(false),
             released: AtomicBool::new(false),
             mailbox: Mutex::new((Vec::new(), false, 0, capture::Format::Jpeg)),
+            stale: AtomicU64::new(0),
+            started: Mutex::new(None),
             mail: Condvar::new(),
             repaint: Mutex::new(None),
         })
@@ -267,7 +331,43 @@ impl Hub {
         self.hidden.load(Ordering::Relaxed)
     }
 
+    /// Asks for a photo, if there's a picture to take one of.
+    pub(crate) fn ask_photo(&self) {
+        self.update(|s| s.photo = None);
+        self.want_photo.store(self.pictured(), Ordering::Relaxed);
+    }
+
+    /// Whether apps get a picture, from the camera or one that's frozen.
+    pub(crate) fn pictured(&self) -> bool {
+        let live = || lock(&self.status).live && !self.waiting.load(Ordering::Relaxed);
+        !self.hidden() && (self.held.load(Ordering::Relaxed) || live())
+    }
+
+    pub(crate) fn frozen(&self) -> bool {
+        self.frozen.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn ask_auto(&self) {
+        *lock(&self.auto_asked) = Some(Instant::now());
+    }
+
+    pub(crate) fn drop_auto(&self) {
+        *lock(&self.auto_asked) = None;
+    }
+
+    pub(crate) fn set_frozen(&self, frozen: bool) {
+        self.drop_auto();
+        if self.frozen.swap(frozen, Ordering::Relaxed) != frozen {
+            self.update(|s| s.frozen = frozen);
+            if !frozen && !self.consumer_active.load(Ordering::Relaxed) {
+                // Or a call could start with the frozen picture while a slow camera takes its next.
+                self.drop_frames();
+            }
+        }
+    }
+
     pub(crate) fn set_hidden(&self, hidden: bool) {
+        self.drop_auto();
         if self.hidden.swap(hidden, Ordering::Relaxed) != hidden {
             log(if hidden {
                 "camera hidden"
@@ -279,6 +379,7 @@ impl Hub {
     }
 
     fn post(&self, frame: &mut Vec<u8>, pulled: u64, format: capture::Format) {
+        lock(&self.started).get_or_insert_with(Instant::now);
         let mut mailbox = lock(&self.mailbox);
         std::mem::swap(&mut mailbox.0, frame);
         (mailbox.1, mailbox.2, mailbox.3) = (true, pulled, format);
@@ -286,12 +387,57 @@ impl Hub {
         self.mail.notify_one();
     }
 
+    /// Whether apps get the frozen picture. Picked before the first one of this call, Frozen
+    /// waits for it, as the last one decoded could be from an earlier call. A camera's first
+    /// pictures are often dark, so it waits those out too. Once held, a picture outlasts its
+    /// camera until the call ends.
+    fn hold(&self, newest: u64) -> bool {
+        let current = self.is_current(newest);
+        let settled = || lock(&self.started).is_none_or(|t| t.elapsed() >= FREEZE_AFTER);
+        let held = if self.held.load(Ordering::Relaxed) {
+            current || self.in_call.load(Ordering::Relaxed)
+        } else {
+            current && settled()
+        };
+        let frozen = self.frozen();
+        let held = frozen && held;
+        self.held.store(held, Ordering::Relaxed);
+        self.waiting.store(frozen && !held, Ordering::Relaxed);
+        held
+    }
+
+    /// Whether a frame came since this call began.
+    fn is_current(&self, frame: u64) -> bool {
+        frame > self.stale.load(Ordering::Relaxed)
+    }
+
+    /// Marks every frame so far as old, so apps don't get them from now on.
+    fn drop_frames(&self) {
+        let last = lock(&self.mailbox).2;
+        self.stale.store(last, Ordering::Relaxed);
+    }
+
+    /// A call starts with its own picture when Frozen was left on, even if the window kept the
+    /// camera running in between. A live camera's newest is still good, and a slow one can take
+    /// seconds to send the next.
+    fn new_call(&self) {
+        if self.frozen() || !lock(&self.status).live {
+            self.drop_frames();
+        }
+        self.held.store(false, Ordering::Relaxed);
+    }
+
     pub(crate) fn update(&self, f: impl FnOnce(&mut Status)) {
         let mut status = lock(&self.status);
-        let before = status.summary();
+        let (before, was_live) = (status.summary(), status.live);
         f(&mut status);
-        let after = status.summary();
+        let (after, stopped) = (status.summary(), was_live && !status.live);
         drop(status);
+        if stopped {
+            *lock(&self.started) = None;
+            // Or the next camera's first frame, often a dark one, would set the sliders.
+            self.drop_auto();
+        }
         if after != before {
             log(&after);
         }
@@ -368,34 +514,7 @@ fn camera_loop(hub: &Hub, commands: &Receiver<Command>) {
     if !watching {
         log("can't register for device arrivals, so the camera is looked for every few seconds");
     }
-    let mut camera = CameraThread {
-        hub,
-        commands,
-        watching,
-        chosen: capture::Choice::default(),
-        camera: None,
-        other: None,
-        jpeg: Vec::new(),
-        last_watched: None,
-        arrivals: 0,
-        window_alone: None,
-        counted: (Instant::now(), 0),
-        asked: (Instant::now(), 0, 0, Duration::ZERO),
-        last_frame: Instant::now(),
-        rest_until: None,
-        failing_since: None,
-        reclose: None,
-        exposure: SteadyState {
-            started: Instant::now(),
-            steady: Steady::default(),
-            on: false,
-            brightness: f32::NAN,
-            seen: 0,
-        },
-        pulled: 0,
-        focus: FocusState::default(),
-        white: WhiteState::default(),
-    };
+    let mut camera = CameraThread::new(hub, commands, watching);
     while !hub.quit.load(Ordering::Relaxed) {
         camera.step();
     }
@@ -404,6 +523,10 @@ fn camera_loop(hub: &Hub, commands: &Receiver<Command>) {
         Err(e) => log(&format!(
             "couldn't hand the camera back on the way out ({e})"
         )),
+    }
+    // One stopped halfway would leave its body in remote mode.
+    for closing in camera.unclosed.iter_mut().filter_map(|u| u.closing.take()) {
+        closing.join().ok();
     }
     hub.released.store(true, Ordering::Relaxed);
 }
@@ -417,11 +540,24 @@ fn camera_loop(hub: &Hub, commands: &Receiver<Command>) {
 pub(crate) fn let_go(hub: &Hub) {
     hub.quit.store(true, Ordering::Relaxed);
     let started = Instant::now();
-    while !hub.released.load(Ordering::Relaxed) && started.elapsed() < Duration::from_secs(3) {
+    let olympus = matches!(
+        *lock(&hub.chosen),
+        capture::Choice::Ptp {
+            vendor: capture::Vendor::Olympus,
+            ..
+        }
+    );
+    // Those can take 5 s to change mode, and won't be asked anything else until they have.
+    let patience = Duration::from_secs(if olympus { 8 } else { 3 });
+    while !hub.released.load(Ordering::Relaxed) && started.elapsed() < patience {
         thread::sleep(Duration::from_millis(20));
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about the camera, not states of one machine"
+)]
 struct CameraThread<'a> {
     hub: &'a Hub,
     commands: &'a Receiver<Command>,
@@ -431,6 +567,8 @@ struct CameraThread<'a> {
     other: Option<Box<dyn capture::Source>>,
     jpeg: Vec<u8>,
     last_watched: Option<Instant>,
+    /// [`Hub::watched`] at the step before.
+    watched: bool,
     arrivals: u64,
     window_alone: Option<Instant>,
     counted: (Instant, u32),
@@ -439,12 +577,52 @@ struct CameraThread<'a> {
     last_frame: Instant,
     rest_until: Option<Instant>,
     failing_since: Option<Instant>,
-    /// A close the camera refused, which may have left its live view and sensor running.
-    reclose: Option<Instant>,
+    /// The camera turned its login down. Cameras lock an account after a few of those, so it
+    /// isn't tried again until someone asks.
+    login_refused: bool,
+    /// A picture has come since the last refusal, so the login is right and the next refusal is
+    /// worth one more try.
+    signed_in: bool,
+    /// `other` has been told to start.
+    started: bool,
+    /// The last camera opened but then failed, so its reason stays up until a picture comes.
+    broke: bool,
+    /// Since when the camera has answered without a picture.
+    quiet: Option<Instant>,
+    unclosed: Vec<Unclosed>,
+    /// Webcam controls changed but not saved yet, and when the last one was.
+    unsaved: Vec<(u32, i64, bool)>,
+    changed: Option<Instant>,
+    /// [`capture::changes`] when the camera was last looked for.
+    looked: u64,
+    /// The same for what's plugged in beside it.
+    looked_beside: u64,
     exposure: SteadyState,
     pulled: u64,
     focus: FocusState,
     white: WhiteState,
+}
+
+/// A Canon that refused its close, which may have left its live view and sensor running.
+struct Unclosed {
+    id: String,
+    tried: Instant,
+    /// Another try, on a thread of its own so a slow or hung body can't hold up the camera in use.
+    closing: Option<thread::JoinHandle<bool>>,
+}
+
+/// Whether the body is closed now, or gone.
+fn close_again(id: &str) -> bool {
+    log("opening a camera again to finish closing it");
+    match Camera::open_at(id).map(Camera::close) {
+        Ok(Ok(()) | Err(canon::Error::Disconnected)) => true,
+        Ok(Err(e)) => {
+            log(&format!("the camera didn't take the close: {e}"));
+            false
+        }
+        // One that was busy for the close can still be busy now. Off or unplugged closes it too.
+        Err(_) => canon::wpd::device_ids().is_ok_and(|ids| ids.iter().all(|i| i != id)),
+    }
 }
 
 struct SteadyState {
@@ -455,45 +633,94 @@ struct SteadyState {
     seen: u64,
 }
 
-impl CameraThread<'_> {
+impl<'a> CameraThread<'a> {
+    fn new(hub: &'a Hub, commands: &'a Receiver<Command>, watching: bool) -> Self {
+        Self {
+            hub,
+            commands,
+            watching,
+            chosen: capture::Choice::default(),
+            camera: None,
+            other: None,
+            jpeg: Vec::new(),
+            last_watched: None,
+            watched: false,
+            arrivals: 0,
+            window_alone: None,
+            counted: (Instant::now(), 0),
+            asked: (Instant::now(), 0, 0, Duration::ZERO),
+            last_frame: Instant::now(),
+            rest_until: None,
+            failing_since: None,
+            login_refused: false,
+            signed_in: false,
+            started: false,
+            broke: false,
+            quiet: None,
+            unclosed: Vec::new(),
+            unsaved: Vec::new(),
+            changed: None,
+            looked: 0,
+            looked_beside: 0,
+            exposure: SteadyState {
+                started: Instant::now(),
+                steady: Steady::default(),
+                on: false,
+                brightness: f32::NAN,
+                seen: 0,
+            },
+            pulled: 0,
+            focus: FocusState::default(),
+            white: WhiteState::default(),
+        }
+    }
+
     fn step(&mut self) {
         if canon::arrivals() != self.arrivals {
             self.arrivals = canon::arrivals();
             log("the camera turned on or was plugged in");
         }
         self.follow_choice();
+        self.finish_closing();
         self.pause_if_alone();
-        if self.hub.watched() {
+        let watched = self.hub.watched();
+        // Counted from the step that sees it end, as time the laptop spent asleep doesn't count.
+        if std::mem::replace(&mut self.watched, watched) || watched {
             self.last_watched = Some(Instant::now());
         }
         let wanted = !self.hub.hidden() && self.last_watched.is_some_and(|t| t.elapsed() < LINGER);
         if !wanted {
-            if self.camera.is_none() && self.reclose.is_some_and(|t| t.elapsed() >= RECLOSE) {
-                self.reclose = None;
-                log("opening the camera again to finish closing it");
-                self.open();
-            }
-            if self.hub.paused.load(Ordering::Relaxed) {
-                if resume_asked(self.commands, Duration::from_millis(250)) {
-                    self.window_alone = Some(Instant::now());
-                    self.pause_if_alone();
-                }
-                if self.camera.is_none() {
-                    return;
-                }
-            }
+            self.save_changed();
             if let Some(other) = self.other.take() {
-                let closed = other.close();
+                if let Err(e) = other.close() {
+                    log(&format!("the camera didn't take the close: {e}"));
+                }
                 self.hub.update(|s| {
                     s.live = false;
-                    s.problem = closed.err().map(|e| e.to_string());
+                    s.fps = 0.0;
+                    s.controls.clear();
+                    s.problem = None;
                 });
             }
             self.idle();
-            drain(self.commands, Duration::from_millis(250));
+            if !self.hub.in_call.load(Ordering::Relaxed) {
+                self.hub.drop_frames();
+            }
+            self.notice_unplugged();
+            if resume_asked(self.commands, Duration::from_millis(250)) {
+                self.window_alone = Some(Instant::now());
+                self.pause_if_alone();
+                self.sign_in_again();
+            }
             return;
         }
         if self.resting() {
+            return;
+        }
+        if self.login_refused {
+            if resume_asked(self.commands, Duration::from_millis(250)) {
+                self.sign_in_again();
+            }
             return;
         }
         if self.camera.is_none() && self.other.is_none() {
@@ -501,12 +728,121 @@ impl CameraThread<'_> {
             return;
         }
         if self.other.is_some() {
+            self.look_beside();
             self.pass_other();
             return;
         }
         let mut stalled = false;
         let result = self.pass(&mut stalled);
         self.settle(result, stalled);
+    }
+
+    fn finish_closing(&mut self) {
+        self.unclosed.retain_mut(|u| {
+            if let Some(done) = u.closing.take_if(|t| t.is_finished()) {
+                u.tried = Instant::now();
+                if done.join().unwrap_or(false) {
+                    return false;
+                }
+            }
+            if u.closing.is_none() && u.tried.elapsed() >= RECLOSE {
+                u.tried = Instant::now();
+                let id = u.id.clone();
+                let closing = thread::Builder::new().name("camera close".into());
+                u.closing = closing
+                    .spawn(move || {
+                        crate::mta();
+                        close_again(&id)
+                    })
+                    .ok();
+            }
+            true
+        });
+    }
+
+    /// Whether the chosen Canon is being closed on another thread right now.
+    fn is_closing(&self) -> bool {
+        let mut closing = self
+            .unclosed
+            .iter()
+            .filter(|u| u.closing.is_some())
+            .peekable();
+        closing.peek().is_some()
+            && canon_id(&self.chosen)
+                .and_then(Result::ok)
+                .is_some_and(|id| closing.any(|u| u.id == id))
+    }
+
+    /// Between calls nothing asks the camera anything, so a plug pulled then only shows here, and
+    /// so does putting it back.
+    fn notice_unplugged(&mut self) {
+        let changes = capture::changes();
+        let shut = self.camera.is_none() && self.other.is_none();
+        if changes == self.looked || !shut || matches!(self.chosen, capture::Choice::Network(_)) {
+            return;
+        }
+        self.looked = changes;
+        let found = capture::list();
+        capture::look_beside(&capture::opened(), &found);
+        let there = self.chosen.find(&found).and_then(|i| found.get(i));
+        let there = there.map(|c| c.label().to_owned());
+        if there.is_some() == lock(&self.hub.status).camera.is_some() {
+            return;
+        }
+        let missing = there.is_none().then(|| self.missing());
+        self.hub
+            .update(|s| (s.camera, s.listed, s.problem) = (there, true, missing));
+    }
+
+    /// A webcam plugged in during the call isn't this one, even with the same name.
+    fn look_beside(&mut self) {
+        let changes = capture::changes();
+        if changes == self.looked_beside || !matches!(self.chosen, capture::Choice::Video { .. }) {
+            return;
+        }
+        self.looked_beside = changes;
+        let opened = capture::opened();
+        // Listing them can take a while, and this thread has frames to read.
+        let spawned = thread::Builder::new().spawn(move || {
+            crate::mta();
+            capture::look_beside(&opened, &capture::list());
+        });
+        if let Err(e) = spawned {
+            log(&format!("can't look for other webcams: {e}"));
+        }
+    }
+
+    /// Notes where a webcam is now when it was opened in another port than the last time. `last`
+    /// is what was open before, as only a webcam seen in this run is known not to be a twin.
+    fn follow_move(&mut self, last: &str) {
+        let capture::Choice::Video { link, name } = &self.chosen else {
+            return;
+        };
+        let now = capture::opened();
+        if !last.eq_ignore_ascii_case(link)
+            || now.eq_ignore_ascii_case(link)
+            || !capture::moved_alone()
+        {
+            return;
+        }
+        let moved = capture::Choice::Video {
+            link: now,
+            name: name.clone(),
+        };
+        let mut chosen = lock(&self.hub.chosen);
+        if *chosen == self.chosen {
+            log("the webcam is in another port");
+            selection::follow(&self.chosen, &moved);
+            chosen.clone_from(&moved);
+            self.chosen = moved;
+        }
+        drop(chosen);
+    }
+
+    fn sign_in_again(&mut self) {
+        if std::mem::take(&mut self.login_refused) {
+            self.hub.update(|s| (s.refused, s.problem) = (false, None));
+        }
     }
 
     /// Between calls the body stays open and awake with live view off. A T3 that puts itself
@@ -522,17 +858,11 @@ impl CameraThread<'_> {
         }
         let gone = match &result {
             Err(canon::Error::Disconnected) => true,
-            Err(_) => !canon::present(),
+            Err(_) => !cam.present(),
             Ok(()) => false,
         };
         if gone {
-            self.camera = None;
-            self.hub.update(|s| {
-                s.camera = None;
-                s.live = false;
-                s.fps = 0.0;
-                s.problem = Some(ASLEEP.into());
-            });
+            self.lose_camera();
         } else if was_live || result.is_err() {
             if let Err(e) = &result
                 && was_live
@@ -542,26 +872,45 @@ impl CameraThread<'_> {
             self.hub.update(|s| {
                 s.live = false;
                 s.fps = 0.0;
-                s.problem = result.err().map(|e| e.to_string());
+                s.problem = None;
             });
         }
     }
 
+    fn lose_camera(&mut self) {
+        self.camera = None;
+        // Arrivals tell when it was really off. Without them, any drop could have been that.
+        if !self.watching {
+            self.focus.lens = None;
+        }
+        self.hub.update(|s| {
+            s.camera = None;
+            s.live = false;
+            s.fps = 0.0;
+            s.problem = Some(ASLEEP.into());
+        });
+    }
+
     fn close(&mut self, cam: Camera) -> Result<(), canon::Error> {
+        let id = cam.id();
         let closed = cam.close();
-        self.reclose = match &closed {
-            Err(e) if *e != canon::Error::Disconnected => {
-                log(&format!("the camera didn't take the close: {e}"));
-                Some(Instant::now())
-            }
-            _ => None,
-        };
+        if let Err(e) = &closed
+            && *e != canon::Error::Disconnected
+        {
+            log(&format!("the camera didn't take the close: {e}"));
+            self.unclosed.push(Unclosed {
+                id,
+                tried: Instant::now(),
+                closing: None,
+            });
+        }
         closed
     }
 
     fn release(&mut self) -> Result<(), String> {
+        self.save_changed();
         match (self.camera.take(), self.other.take()) {
-            (Some(cam), _) => cam.close().map_err(|e| e.to_string()),
+            (Some(cam), _) => self.close(cam).map_err(|e| e.to_string()),
             (_, Some(other)) => other.close().map_err(|e| e.to_string()),
             (None, None) => Ok(()),
         }
@@ -573,20 +922,45 @@ impl CameraThread<'_> {
             return;
         }
         log(&format!("switching to {}", chosen.label()));
+        if let Err(e) = self.release() {
+            log(&format!("the last camera didn't take the close: {e}"));
+        }
         self.chosen = chosen;
-        let closed = self.release();
         self.rest_until = None;
         self.failing_since = None;
+        (self.login_refused, self.signed_in, self.broke) = (false, false, false);
+        // Hidden can keep the new one from being opened, so look whether it's there.
+        self.looked = u64::MAX;
+        let network = matches!(self.chosen, capture::Choice::Network(_));
+        let named = network.then(|| self.chosen.label().to_owned());
+        self.hub.update(|s| {
+            (s.camera, s.listed) = (named, network);
+            s.live = false;
+            s.fps = 0.0;
+            (s.resting, s.refused, s.not_eos) = (false, false, false);
+            s.controls.clear();
+            s.problem = None;
+        });
+        self.forget_eos();
+        self.hub.drop_frames();
+        // Anything still waiting was meant for the last camera.
+        while self.commands.try_recv().is_ok() {}
+        // The new one gets the whole time before Pause After.
+        self.window_alone = None;
+    }
+
+    /// Drops what was worked out for the last EOS body, so none of it lands on the next camera.
+    fn forget_eos(&mut self) {
+        *lock(&self.hub.post_white) = None;
         self.focus = FocusState::default();
         self.white = WhiteState::default();
         self.hub.want_sharpness.store(false, Ordering::Relaxed);
         self.hub.want_cast.store(false, Ordering::Relaxed);
         self.hub.update(|s| {
-            s.camera = None;
-            s.live = false;
-            s.fps = 0.0;
-            s.resting = false;
-            s.problem = closed.err();
+            s.settings.clear();
+            (s.battery, s.mode, s.focus_mode, s.off_target) = (None, None, None, None);
+            (s.white_held, s.light, s.white_unseen) = (None, None, false);
+            s.focus = focus::Report::default();
         });
     }
 
@@ -628,63 +1002,102 @@ impl CameraThread<'_> {
     }
 
     fn open(&mut self) {
+        if self.is_closing() {
+            wait_for_camera(self.commands, Duration::from_millis(250), self.looked);
+            return;
+        }
         canon::arrived();
-        let opened = match &self.chosen {
-            capture::Choice::Ptp {
-                vendor: capture::Vendor::Canon,
-                model,
-            } if model.is_empty() => Camera::open(),
-            capture::Choice::Ptp {
-                vendor: capture::Vendor::Canon,
-                ..
-            } => capture::ptp_id(&self.chosen)
-                .map_or(Err(canon::Error::NotFound), |id| Camera::open_at(&id)),
-            _ => return self.open_other(),
+        self.looked = capture::changes();
+        self.looked_beside = self.looked;
+        let Some(id) = canon_id(&self.chosen) else {
+            return self.open_other();
         };
-        match opened {
+        match id.and_then(|id| Camera::open_at(&id)) {
             Ok(c) => {
+                self.unclosed.retain(|u| u.id != c.id());
                 crate::vcam::remember_model(c.model());
                 self.hub.update(|s| {
-                    s.camera = Some(c.model().to_owned());
+                    (s.camera, s.listed) = (Some(c.model().to_owned()), false);
+                    s.not_eos = false;
                     s.problem = None;
                 });
                 self.camera = Some(c);
                 self.failing_since = None;
             }
-            Err(e) => self.unreachable(&e.to_string(), e == canon::Error::NotFound),
+            Err(e) if e.no_live_view() => {
+                self.forget_eos();
+                self.open_other();
+            }
+            Err(e) => {
+                self.unreachable(&e.to_string(), e == canon::Error::NotFound, None);
+            }
         }
     }
 
     fn open_other(&mut self) {
+        let last = capture::opened();
         match capture::open(&self.chosen) {
-            Ok(other) => {
+            Ok(mut other) => {
+                self.follow_move(&last);
                 crate::vcam::remember_model(other.model());
+                let mut saved = selection::controls(&self.chosen);
+                if selection::needs_reset(&self.chosen) {
+                    saved = other.controls().iter().filter_map(as_started).collect();
+                    selection::save_controls(&self.chosen, &saved);
+                }
+                send_saved(other.as_mut(), &saved);
                 self.hub.update(|s| {
-                    s.camera = Some(other.model().to_owned());
-                    s.problem = None;
+                    (s.not_eos, s.listed) = (true, false);
+                    if !self.broke || s.problem.is_none() {
+                        s.camera = Some(other.model().to_owned());
+                        s.problem = None;
+                    }
                 });
                 self.other = Some(other);
+                (self.started, self.quiet) = (false, None);
                 self.failing_since = None;
             }
-            Err(e) => self.unreachable(&e.to_string(), e == capture::Error::NotFound),
+            Err(e) => {
+                self.unreachable(&e.to_string(), e == capture::Error::NotFound, sentence(&e));
+            }
         }
     }
 
-    fn unreachable(&self, why: &str, absent: bool) {
-        let said = if absent { ASLEEP } else { REFUSED };
-        if lock(&self.hub.status).problem.as_deref() != Some(said) {
+    /// `said` is the camera's own reason, when it's worded for the window.
+    fn unreachable(&mut self, why: &str, absent: bool, said: Option<String>) {
+        let said = if absent {
+            self.missing()
+        } else {
+            said.unwrap_or_else(|| REFUSED.to_owned())
+        };
+        self.broke = false;
+        if lock(&self.hub.status).problem.as_ref() != Some(&said) {
             log(&format!("can't open the camera: {why}"));
         }
         self.hub.update(|s| {
             s.camera = None;
-            s.problem = Some(said.to_owned());
+            s.controls.clear();
+            s.problem = Some(said);
         });
         let wait = if absent && self.watching {
             ABSENT_CHECK
         } else {
             REOPEN
         };
-        wait_for_camera(self.commands, wait);
+        wait_for_camera(self.commands, wait, self.looked);
+    }
+
+    fn missing(&self) -> String {
+        match &self.chosen {
+            capture::Choice::Video { name, .. } => {
+                format!("Can't find the {name}. Plug it in, or pick another camera.")
+            }
+            capture::Choice::Network(address) => format!(
+                "Can't find a camera at {}. Check that it's on, and that its address is right.",
+                address.host()
+            ),
+            capture::Choice::Ptp { .. } => ASLEEP.to_owned(),
+        }
     }
 
     fn run_commands(&mut self) -> Result<(), canon::Error> {
@@ -703,14 +1116,20 @@ impl CameraThread<'_> {
                     cam.autofocus()?;
                     self.focus.forget();
                 }
-                Command::Autofocus => self.focus.start(hub, focus::SEARCH, self.pulled),
+                Command::Autofocus => {
+                    self.focus.faceless = 0;
+                    self.focus
+                        .start(hub, focus::SEARCH, self.pulled, Why::Press);
+                }
                 Command::Focus(step) => {
+                    self.focus.pending = None;
+                    self.focus.why = Why::Hold;
                     self.focus
                         .stop(hub, self.exposure.started.elapsed().as_secs_f64());
                     self.focus.drive(cam, step)?;
                     self.focus.keep();
                 }
-                Command::Retry => {}
+                Command::Control(..) | Command::Retry | Command::ResetControls => {}
             }
         }
         Ok(())
@@ -728,16 +1147,18 @@ impl CameraThread<'_> {
         };
         if !lock(&hub.status).live {
             cam.start_live_view()?;
+            self.focus.faceless = 0;
             let prefs = *lock(&hub.exposure);
+            let settle = self.pulled + STARTUP_SETTLE;
             if self.focus.lost(&prefs, cam) {
-                self.focus.restore(hub, cam, self.pulled)?;
+                self.focus.restore(hub, cam, settle)?;
             } else if prefs.autofocus
                 && prefs.hold_focus
                 && !prefs.camera_af
                 && cam.get(Prop::FocusMode) != Some(FOCUS_MF)
             {
                 // Live view starts again whenever an app opens the camera.
-                self.focus.start(hub, focus::NUDGE, self.pulled);
+                self.focus.start(hub, focus::NUDGE, settle, Why::Hold);
             }
             self.last_frame = Instant::now();
             log(&format!(
@@ -780,7 +1201,10 @@ impl CameraThread<'_> {
         }
 
         let measure = *lock(&hub.measure);
-        let (seq, level, prefs) = self.exposure.update(hub, cam, &measure)?;
+        let (seq, level, prefs, exposed) = self.exposure.update(hub, cam, &measure)?;
+        if exposed {
+            self.focus.exposure_changed(self.pulled);
+        }
         let t = self.exposure.started.elapsed().as_secs_f64();
         self.focus.update(hub, cam, &measure, self.pulled, t)?;
         self.white.update(hub, cam, &measure, t)?;
@@ -798,48 +1222,175 @@ impl CameraThread<'_> {
         Ok(())
     }
 
+    /// True when the camera was closed to open again at a new picture size. Canon's commands
+    /// are dropped here, so they can't pile up and reach a Canon picked later.
+    fn change_controls(&mut self) -> bool {
+        let mut asked: Vec<(u32, Option<i64>, bool)> = Vec::new();
+        while let Ok(cmd) = self.commands.try_recv() {
+            self.window_alone = self.window_alone.map(|_| Instant::now());
+            match cmd {
+                Command::Control(id, value, auto) => {
+                    // A dragged slider sends dozens, and only the last one matters.
+                    asked.retain(|a| a.0 != id);
+                    asked.push((id, value, auto));
+                }
+                Command::ResetControls => {
+                    let all = self.other.as_mut().map(|o| o.controls());
+                    let back: Vec<_> = all.iter().flatten().filter_map(as_started).collect();
+                    // One the camera won't take right now is sent again at each later open.
+                    self.unsaved.clear();
+                    selection::save_controls(&self.chosen, &back);
+                    asked = back.iter().map(|b| (b.0, Some(b.1), b.2)).collect();
+                }
+                _ => {}
+            }
+        }
+        let Some(other) = self.other.as_mut() else {
+            return false;
+        };
+        if asked.is_empty() {
+            if self.changed.is_some_and(|t| t.elapsed() >= CONTROLS_SETTLE) {
+                let controls = other.controls();
+                self.hub.update(|s| s.controls = controls);
+                self.save_changed();
+            }
+            return false;
+        }
+        // Turning Automatic off keeps what the camera had settled on, which the window can't know.
+        let manual = asked.iter().any(|a| a.1.is_none() && !a.2);
+        let settled = if manual { other.controls() } else { Vec::new() };
+        for (id, value, auto) in asked {
+            let now = || settled.iter().find(|c| c.id == id).map(|c| c.value);
+            let value = value.or_else(now).unwrap_or_default();
+            if let Err(e) = other.set(id, value, auto) {
+                log(&format!("the camera kept its setting: {e}"));
+                continue;
+            }
+            self.unsaved.retain(|u| u.0 != id);
+            self.unsaved.push((id, value, auto));
+        }
+        self.changed = Some(Instant::now());
+        if self.unsaved.iter().any(|u| u.0 == capture::PICTURE_SIZE) {
+            self.save_changed();
+            if let Some(other) = self.other.take() {
+                other.close().ok();
+            }
+            self.hub.update(|s| s.live = false);
+            return true;
+        }
+        false
+    }
+
+    fn save_changed(&mut self) {
+        self.changed = None;
+        let changed = std::mem::take(&mut self.unsaved);
+        if !changed.is_empty() {
+            selection::save_controls(&self.chosen, &changed);
+        }
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "runs on the camera thread, where waiting for the body is fine"
     )]
     fn pass_other(&mut self) {
         let hub = self.hub;
+        if self.change_controls() {
+            return;
+        }
         let Some(src) = self.other.as_mut() else {
             return;
         };
-        let starting = !lock(&hub.status).live;
+        let starting = !std::mem::replace(&mut self.started, true);
         let frame =
             if starting { src.start() } else { Ok(()) }.and_then(|()| src.frame(&mut self.jpeg));
+        let quiet = match frame {
+            Ok(None) => *self.quiet.get_or_insert_with(Instant::now),
+            _ => Instant::now(),
+        };
+        // The others time their own frames, but a body can answer busy for good.
+        let stuck = matches!(self.chosen, capture::Choice::Ptp { .. }) && quiet.elapsed() > STALL;
+        let frame = if stuck {
+            Err(capture::Error::Unsupported(format!(
+                "The {} answers but sends no picture. Close any menu open on it, or turn it off and on.",
+                src.model()
+            )))
+        } else {
+            frame
+        };
+        let first = matches!(frame, Ok(Some(_))) && !lock(&hub.status).live;
         match frame {
             Ok(Some(format)) => {
+                (self.quiet, self.signed_in, self.broke) = (None, true, false);
+                if first {
+                    // Before the picture goes on, since one that can't be read gives a new reason.
+                    hub.update(|s| s.problem = None);
+                }
                 self.pulled += 1;
                 hub.post(&mut self.jpeg, self.pulled, format);
                 self.counted.1 += 1;
             }
             Ok(None) => thread::sleep(Duration::from_millis(5)),
             Err(e) => {
-                // Leaves the body out of live view and remote control, which a plain drop doesn't.
-                if let Some(src) = self.other.take() {
-                    src.close().ok();
-                }
-                hub.update(|s| {
-                    s.camera = None;
-                    s.live = false;
-                    s.fps = 0.0;
-                    s.problem = Some("The camera stopped sending pictures. Trying again.".into());
-                });
-                log(&format!("the camera stopped: {e}"));
-                wait_for_camera(self.commands, REOPEN);
+                self.stopped(&e);
                 return;
             }
         }
-        if starting {
-            hub.update(|s| s.live = true);
+        // Some bodies only take settings once live view has handed them over, and a webcam can
+        // have been opened again in another size on the way to its first picture.
+        let again = match self.chosen {
+            capture::Choice::Ptp { .. } => starting,
+            capture::Choice::Video { .. } => first,
+            capture::Choice::Network(_) => false,
+        };
+        if again {
+            // One changed a moment ago isn't in the file yet.
+            self.save_changed();
+        }
+        if again && let Some(other) = self.other.as_mut() {
+            send_saved(other.as_mut(), &selection::controls(&self.chosen));
+        }
+        if starting || first {
+            let model = self.other.as_ref().map(|o| o.model().to_owned());
+            // Read again with the first picture, since the size that works can be a smaller one.
+            let controls = self.other.as_mut().map(|o| o.controls());
+            hub.update(|s| {
+                s.controls = controls.unwrap_or_default();
+                if first {
+                    (s.live, s.camera) = (true, model);
+                }
+            });
         }
         if self.counted.0.elapsed() >= Duration::from_secs(1) {
             let fps = self.counted.1 as f32 / self.counted.0.elapsed().as_secs_f32();
             self.counted = (Instant::now(), 0);
             hub.update(|s| s.fps = fps);
+        }
+    }
+
+    fn stopped(&mut self, e: &capture::Error) {
+        self.save_changed();
+        // Leaves the body out of live view and remote control, which a plain drop doesn't.
+        if let Some(src) = self.other.take() {
+            src.close().ok();
+        }
+        self.broke = true;
+        let refused = matches!(e, capture::Error::Login(_));
+        self.login_refused = refused && !std::mem::take(&mut self.signed_in);
+        let again = refused && !self.login_refused;
+        self.hub.update(|s| {
+            s.camera = None;
+            (s.live, s.refused) = (false, self.login_refused);
+            s.fps = 0.0;
+            s.controls.clear();
+            s.problem =
+                Some(sentence(e).filter(|_| !again).unwrap_or_else(|| {
+                    "The camera stopped sending pictures. Trying again.".into()
+                }));
+        });
+        log(&format!("the camera stopped: {e}"));
+        if !self.login_refused {
+            wait_for_camera(self.commands, REOPEN, capture::changes());
         }
     }
 
@@ -851,18 +1402,12 @@ impl CameraThread<'_> {
         // Any error with the camera missing from WPD's list is a disconnect, not a reason to rest.
         let gone = match &result {
             Err(canon::Error::Disconnected) => true,
-            Err(_) => !canon::present(),
+            Err(_) => !self.camera.as_ref().is_some_and(Camera::present),
             Ok(()) => false,
         };
         if gone {
-            self.camera = None;
             self.failing_since = None;
-            self.hub.update(|s| {
-                s.camera = None;
-                s.live = false;
-                s.fps = 0.0;
-                s.problem = Some(ASLEEP.into());
-            });
+            self.lose_camera();
             return;
         }
         if let Err(e) = &result {
@@ -880,12 +1425,15 @@ impl CameraThread<'_> {
             }
             self.rest_until = Some(Instant::now() + if stalled { REST } else { ERROR_REST });
             self.failing_since = None;
-            let why = if stalled {
-                "The camera stopped sending live view, probably from heat. Trying again in a minute."
-            } else {
-                "The camera keeps failing. Trying again in 20 seconds."
-            }
-            .to_owned();
+            let why = match &result {
+                _ if stalled => "The camera stopped sending live view, probably from heat. Trying again in a minute.".to_owned(),
+                Err(e) => {
+                    let why = plain(e);
+                    let why = why.strip_suffix(" Trying again.").unwrap_or(&why);
+                    format!("{why} Trying again in 20 seconds.")
+                }
+                Ok(()) => "The camera keeps failing. Trying again in 20 seconds.".to_owned(),
+            };
             self.hub.update(|s| {
                 s.problem = Some(why);
                 s.live = false;
@@ -917,7 +1465,7 @@ impl SteadyState {
         hub: &Hub,
         cam: &mut Camera,
         measure: &Measure,
-    ) -> Result<(u64, f32, exposure::Prefs), canon::Error> {
+    ) -> Result<(u64, f32, exposure::Prefs, bool), canon::Error> {
         let prefs = *lock(&hub.exposure);
         let t = self.started.elapsed().as_secs_f64();
         let active = prefs.steady && cam.mode() == Some(MODE_M);
@@ -927,6 +1475,7 @@ impl SteadyState {
             self.seen = measure.frame;
         }
         let (seq, level) = (measure.frame, measure.level);
+        let mut changed = false;
         if active
             && seq != self.seen
             && let (Some(iso), Some(shutter)) = (cam.get(Prop::Iso), cam.get(Prop::Shutter))
@@ -948,13 +1497,37 @@ impl SteadyState {
                     canon::values::iso_label(c.iso),
                     canon::values::shutter_label(c.shutter)
                 ));
-                cam.set(Prop::Shutter, c.shutter)?;
-                cam.set(Prop::Iso, c.iso)?;
+                let set = cam
+                    .set(Prop::Shutter, c.shutter)
+                    .and_then(|()| cam.set(Prop::Iso, c.iso));
+                if let Err(e) = set {
+                    // Or the next reading looks as if live view didn't react to the change.
+                    self.steady.remeter(t);
+                    return Err(e);
+                }
                 publish_settings(hub, cam);
+                changed = true;
             }
         }
-        Ok((seq, level, prefs))
+        Ok((seq, level, prefs, changed))
     }
+}
+
+/// Frames to let live view exposure and face detection settle after the mirror flips up.
+const STARTUP_SETTLE: u64 = 15;
+/// Frames to wait after steady exposure changes ISO or shutter before comparing sharpness.
+const EXPOSURE_SETTLE: u64 = 8;
+
+/// What a search is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Why {
+    /// Always Focus, whose small moves add up to a drift that isn't worth remembering.
+    #[default]
+    Hold,
+    /// Someone pressed Autofocus.
+    Press,
+    /// The lens was just put back, so whoever sits down next is who it's for.
+    Restore,
 }
 
 #[derive(Default)]
@@ -965,6 +1538,13 @@ struct FocusState {
     manual: bool,
     lens: Option<(Lens, u64)>,
     nudging: bool,
+    why: Why,
+    /// Set when a search gave up with `NoFace`, so the next face focuses instead of becoming a
+    /// blurry `Watch` baseline.
+    pending: Option<(&'static [i8], u32)>,
+    /// How many searches in a row lost the face. Without a limit, someone who only glances at the
+    /// camera would set one off each time.
+    faceless: u32,
 }
 
 /// Where the lens is, in small steps nearer than its far end.
@@ -1033,8 +1613,49 @@ fn load_lens() -> Option<Lens> {
 fn save_lens(lens: Option<Lens>) {
     let Some(path) = lens_path() else { return };
     match lens {
-        Some(at) => drop(crate::store::write_at(&path, &format!("{at:.1}\n"))),
+        Some(at) => drop(crate::store::write_at(&path, format!("{at:.1}\n"))),
         None => drop(std::fs::remove_file(path)),
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs on the camera thread, where waiting for the mirror and lens is fine"
+)]
+fn wait_live_view(hub: &Hub, cam: &mut Camera) -> Result<(), canon::Error> {
+    let mut scratch = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !hub.quit.load(Ordering::Relaxed) {
+        match cam.frame(&mut scratch) {
+            Ok(Frame::Jpeg) => return Ok(()),
+            Ok(Frame::NotReady) => thread::sleep(Duration::from_millis(30)),
+            Err(e @ canon::Error::Disconnected) => return Err(e),
+            Err(_) => thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs on the camera thread, where waiting for the lens is fine"
+)]
+fn drive_settled(cam: &mut Camera, step: i8) -> Result<(), canon::Error> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match cam.drive_lens(step) {
+            Ok(()) => {
+                thread::sleep(lens_step(step).map_or(Duration::ZERO, |s| s.1));
+                return Ok(());
+            }
+            Err(canon::Error::Ptp {
+                code: 0x2019 | 0xA102,
+                ..
+            }) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -1049,6 +1670,8 @@ impl FocusState {
 
     fn lost(&self, prefs: &exposure::Prefs, cam: &Camera) -> bool {
         prefs.remember_focus
+            // Its own autofocus left the lens somewhere this never saw.
+            && !(prefs.autofocus && prefs.camera_af)
             && cam.get(Prop::FocusMode) != Some(FOCUS_MF)
             && self
                 .lens
@@ -1059,37 +1682,64 @@ impl FocusState {
         clippy::disallowed_methods,
         reason = "runs on the camera thread, where waiting for the lens is fine"
     )]
-    fn restore(&mut self, hub: &Hub, cam: &mut Camera, pulled: u64) -> Result<(), canon::Error> {
-        let saved = load_lens();
+    fn restore(
+        &mut self,
+        hub: &Hub,
+        cam: &mut Camera,
+        wait_until: u64,
+    ) -> Result<(), canon::Error> {
+        // Quitting waits only a few seconds, and the camera still has to be handed back.
+        let quit = || hub.quit.load(Ordering::Relaxed);
+        let saved = load_lens().filter(|&at| at > 0.0);
         log(&format!(
             "remember focus: putting the lens back at {saved:?}"
         ));
+        // Live view needs a moment for the mirror to flip up before DriveLens stops answering busy.
+        wait_live_view(hub, cam)?;
+        let mut sweep_err = false;
         for _ in 0..SWEEP {
-            if let Err(e @ canon::Error::Disconnected) = cam.drive_lens(3) {
-                return Err(e);
+            if quit() {
+                return Ok(());
+            }
+            if let Err(e) = cam.drive_lens(3) {
+                if e == canon::Error::Disconnected {
+                    return Err(e);
+                }
+                if !sweep_err {
+                    log(&format!("remember focus: sweep step skipped ({e})"));
+                    sweep_err = true;
+                }
             }
             thread::sleep(lens_step(3).map_or(Duration::ZERO, |s| s.1));
         }
         let mut lens = 0.0;
-        for (size, n) in steps_to(saved.unwrap_or_default()) {
-            for _ in 0..n {
-                cam.drive_lens(-size)?;
-                record(&mut lens, -size);
-                thread::sleep(lens_step(size).map_or(Duration::ZERO, |s| s.1));
+        let back = steps_to(saved.unwrap_or_default());
+        for size in back
+            .iter()
+            .flat_map(|&(size, n)| std::iter::repeat_n(size, n as usize))
+        {
+            if quit() {
+                return Ok(());
+            }
+            match drive_settled(cam, -size) {
+                Ok(()) => record(&mut lens, -size),
+                Err(e @ canon::Error::Disconnected) => return Err(e),
+                // A body that won't drive its lens still has a picture to give.
+                Err(e) => {
+                    log(&format!("remember focus: stopped on the way back ({e})"));
+                    break;
+                }
             }
         }
         self.lens = Some((lens, canon::arrivals()));
-        if saved.is_none() {
-            save_lens(Some(lens));
-        }
-        // The lens doesn't step the same way twice, so the face finishes the job in small steps.
+        // The lens doesn't step the same way twice, so the face finishes the job.
         if lock(&hub.exposure).autofocus {
             let kind = if saved.is_some() {
                 focus::NUDGE
             } else {
                 focus::SEARCH
             };
-            self.start(hub, kind, pulled);
+            self.start(hub, kind, wait_until, Why::Restore);
         }
         Ok(())
     }
@@ -1105,9 +1755,16 @@ impl FocusState {
         save_lens(None);
     }
 
-    fn start(&mut self, hub: &Hub, kind: (&'static [i8], u32), pulled: u64) {
-        self.search = Some(Search::new(kind).after(pulled));
+    fn exposure_changed(&mut self, pulled: u64) {
+        if let Some(search) = self.search.as_mut() {
+            search.pause(pulled, EXPOSURE_SETTLE);
+        }
+    }
+
+    fn start(&mut self, hub: &Hub, kind: (&'static [i8], u32), wait_until: u64, why: Why) {
+        self.search = Some(Search::new(kind).after(wait_until));
         self.nudging = kind == focus::NUDGE;
+        self.why = why;
         hub.want_sharpness.store(true, Ordering::Relaxed);
         hub.update(|s| s.focus = focus::Report::Searching);
     }
@@ -1134,14 +1791,25 @@ impl FocusState {
         }
         let prefs = *lock(&hub.exposure);
         let holding = prefs.autofocus && prefs.hold_focus && !prefs.camera_af && !manual;
-        hub.want_sharpness
-            .store(holding || self.search.is_some(), Ordering::Relaxed);
+        if !prefs.autofocus || prefs.camera_af {
+            self.pending = None;
+        }
+        let waiting_face = !manual && self.waits(holding);
+        hub.want_sharpness.store(
+            holding || self.search.is_some() || waiting_face,
+            Ordering::Relaxed,
+        );
         if manual || measure.frame == self.seen {
             return Ok(());
         }
         self.seen = measure.frame;
         let Some(search) = self.search.as_mut() else {
-            if holding
+            if waiting_face
+                && measure.sharpness.is_some()
+                && let Some(kind) = self.pending.take()
+            {
+                self.start(hub, kind, pulled, self.why);
+            } else if holding
                 && self
                     .watch
                     .update(t, measure.sharpness.zip(measure.face_width))
@@ -1149,12 +1817,13 @@ impl FocusState {
                 log(
                     "always focus: the face blurred or moved nearer or farther, so nudging the lens",
                 );
-                self.start(hub, focus::NUDGE, pulled);
+                self.start(hub, focus::NUDGE, pulled, Why::Hold);
             }
             return Ok(());
         };
         let step = search.update(measure.frame, measure.sharpness, pulled);
         let done = search.done().then(|| search.report());
+        let capped = search.capped();
         if let Some(step) = step
             && let Err(e) = self.drive(cam, step)
         {
@@ -1163,10 +1832,13 @@ impl FocusState {
         }
         if let Some(report) = done {
             log(&format!("focus: {report:?}"));
-            self.end(report, t);
-            // Small steps can't see a face that's far out of focus, so the whole range is tried.
-            if report == focus::Report::Flat && self.nudging {
-                self.start(hub, focus::SEARCH, pulled);
+            let why = self.why;
+            let escalate = self.nudging && (report == focus::Report::Flat || capped);
+            self.end(report, t, escalate);
+            // Medium and fine steps can't reach a face that's far out of focus, so try the whole
+            // range.
+            if escalate {
+                self.start(hub, focus::SEARCH, pulled, why);
             } else {
                 hub.update(|s| s.focus = report);
             }
@@ -1174,9 +1846,31 @@ impl FocusState {
         Ok(())
     }
 
-    fn end(&mut self, report: focus::Report, t: f64) {
-        if report == focus::Report::Focused {
-            self.keep();
+    /// Whether the next face to show up sets off the search that found none.
+    fn waits(&self, holding: bool) -> bool {
+        self.pending.is_some() && (holding || self.why == Why::Restore)
+    }
+
+    fn end(&mut self, report: focus::Report, t: f64, escalating: bool) {
+        if !escalating {
+            if report == focus::Report::Focused && self.why != Why::Hold {
+                self.keep();
+            }
+            self.faceless = if report == focus::Report::NoFace {
+                self.faceless + 1
+            } else {
+                0
+            };
+            if (1..FACELESS).contains(&self.faceless) {
+                self.pending = Some(if self.nudging {
+                    focus::NUDGE
+                } else {
+                    focus::SEARCH
+                });
+            } else {
+                self.pending = None;
+                self.why = Why::Hold;
+            }
         }
         self.search = None;
         self.watch.rebase(t);
@@ -1289,9 +1983,8 @@ fn save_white(wb: u32, kelvin: Option<u32>) {
     clippy::disallowed_methods,
     reason = "runs on the camera thread, where waiting for the body is fine"
 )]
-fn wait_for_camera(commands: &Receiver<Command>, wait: Duration) {
+fn wait_for_camera(commands: &Receiver<Command>, wait: Duration, seen: u64) {
     let until = Instant::now() + wait;
-    let seen = capture::changes();
     while Instant::now() < until {
         if canon::arrived() || capture::changes() != seen {
             // WPD lists the camera a moment before its PTP session will open.
@@ -1304,6 +1997,39 @@ fn wait_for_camera(commands: &Receiver<Command>, wait: Duration) {
             Err(RecvTimeoutError::Disconnected) => thread::sleep(Duration::from_millis(250)),
         }
     }
+}
+
+/// The id of the body `choice` means, or `None` for a camera that isn't a Canon.
+fn canon_id(choice: &capture::Choice) -> Option<Result<String, canon::Error>> {
+    let capture::Choice::Ptp {
+        vendor: capture::Vendor::Canon,
+        model,
+    } = choice
+    else {
+        return None;
+    };
+    Some(if model.is_empty() {
+        Camera::first()
+    } else {
+        capture::ptp_id(choice).ok_or(canon::Error::NotFound)
+    })
+}
+
+fn send_saved(camera: &mut dyn capture::Source, saved: &[(u32, i64, bool)]) {
+    for &(id, value, auto) in saved {
+        if let Err(e) = camera.set(id, value, auto) {
+            log(&format!("a saved camera setting didn't take: {e}"));
+        }
+    }
+}
+
+/// What puts a control back, or `None` if it's there already or the camera doesn't say.
+fn as_started(c: &capture::Control) -> Option<(u32, i64, bool)> {
+    let (value, auto) = match c.auto {
+        Some(_) => (c.value, true),
+        None => (c.default?, false),
+    };
+    (value != c.value || auto != c.auto.unwrap_or(false)).then_some((c.id, value, auto))
 }
 
 fn resume_asked(commands: &Receiver<Command>, wait: Duration) -> bool {
@@ -1360,44 +2086,32 @@ fn publish_settings(hub: &Hub, cam: &Camera) {
     });
 }
 
-fn pipeline_loop(hub: &Hub) {
+fn pipeline_loop(hub: &Arc<Hub>) {
     let vfx = crate::setup::vfx_dir();
     hub.update(|s| s.vsr_available = vfx.is_some());
-    let mut pipeline = PipelineThread {
-        hub,
-        pipeline: Pipeline::with_gpu(vfx),
-        jpeg: Vec::new(),
-        format: capture::Format::Jpeg,
-        shared: None,
-        last_open: None,
-        open_failed: false,
-        out: Output::default(),
-        pacer: Pacer::default(),
-        tally: Tally::new(),
-        seq: 0,
-        pacing: false,
-        watching: false,
-        last_watched: Instant::now(),
-        builds: 0,
-        trim_at: None,
-        greys: white::Greys::default(),
-        faces: face::Finder::default(),
-        steer: None,
-        skin: white::Skin::new(white::load_shown()),
-        room: None,
-        auto_asked: None,
-        shown: white::load_shown(),
-        shown_saved: Instant::now(),
-        card: None,
-    };
+    let mut pipeline = PipelineThread::new(hub, vfx);
     loop {
         pipeline.step();
     }
 }
 
+/// What Hidden sends, with the size and picture it was made for.
+struct Card {
+    format: Format,
+    cover: Option<Arc<Cover>>,
+    frame: Vec<u8>,
+}
+
 struct PipelineThread<'a> {
-    hub: &'a Hub,
+    hub: &'a Arc<Hub>,
     pipeline: Pipeline,
+    /// Decodes the frames that come while the picture is frozen.
+    behind: Option<Pipeline>,
+    /// Whose frames these are.
+    chosen: capture::Choice,
+    /// When the newest camera frame was decoded.
+    decoded: Option<Instant>,
+    newest: u64,
     jpeg: Vec<u8>,
     format: capture::Format,
     shared: Option<Shared>,
@@ -1417,31 +2131,130 @@ struct PipelineThread<'a> {
     steer: Option<(Instant, autoframe::Steer)>,
     skin: white::Skin,
     room: Option<white::Cast>,
-    auto_asked: Option<Instant>,
     shown: Option<white::Cast>,
     shown_saved: Instant,
-    card: Option<(Format, Vec<u8>)>,
+    card: Option<Card>,
+    /// When an app was last seen reading, or to have stopped.
+    last_app: Option<Instant>,
 }
 
-impl PipelineThread<'_> {
+/// Reads a decoded frame for focus, exposure, and white balance, and returns the skin's cast.
+fn measure(
+    hub: &Hub,
+    pipeline: &Pipeline,
+    faces: &mut face::Finder,
+    greys: &mut white::Greys,
+    look: Look,
+    frame: u64,
+) -> Option<white::Cast> {
+    let (pixels, width) = pipeline.frame();
+    let want_cast = hub.want_cast.load(Ordering::Relaxed);
+    let want_sharpness = hub.want_sharpness.load(Ordering::Relaxed);
+    if want_cast || want_sharpness || look.auto_frame || look.fix_pixels {
+        faces.look(pixels, width);
+    }
+    let face = faces.face().filter(|_| want_sharpness);
+    let measure = Measure {
+        frame,
+        level: exposure::brightness(pixels, width),
+        sharpness: focus::sharpness(pixels, width, face),
+        face_width: faces
+            .face_now()
+            .filter(|_| want_sharpness)
+            .map(|f| f.w as f32),
+        // The room's greys alone, so a face moving around can't look like the light changing.
+        cast: if want_cast {
+            greys.cast(pixels, width)
+        } else {
+            None
+        },
+    };
+    *lock(&hub.measure) = measure;
+    // In mixed light the face is what has to look right, so its skin goes before the room.
+    faces
+        .face_now()
+        .filter(|_| want_cast)
+        .and_then(|f| greys.skin(pixels, width, f))
+}
+
+impl<'a> PipelineThread<'a> {
+    fn new(hub: &'a Arc<Hub>, vfx: Option<std::path::PathBuf>) -> Self {
+        Self {
+            hub,
+            pipeline: Pipeline::with_gpu(vfx),
+            behind: None,
+            chosen: capture::Choice::default(),
+            decoded: None,
+            newest: 0,
+            jpeg: Vec::new(),
+            format: capture::Format::Jpeg,
+            shared: None,
+            last_open: None,
+            open_failed: false,
+            out: Output::default(),
+            pacer: Pacer::default(),
+            tally: Tally::new(),
+            seq: 0,
+            pacing: false,
+            watching: false,
+            last_watched: Instant::now(),
+            builds: 0,
+            trim_at: None,
+            greys: white::Greys::default(),
+            faces: face::Finder::default(),
+            steer: None,
+            skin: white::Skin::new(white::load_shown()),
+            room: None,
+            shown: white::load_shown(),
+            shown_saved: Instant::now(),
+            card: None,
+            last_app: None,
+        }
+    }
+
     fn step(&mut self) {
         self.open_shared();
         let wanted = self
             .shared
             .as_ref()
             .and_then(|s| s.wanted(CONSUMER_IDLE_MS));
-        let active = wanted.is_some();
-        self.hub.consumer_active.store(active, Ordering::Relaxed);
+        self.follow_apps(wanted.is_some());
         if lock(&self.hub.status).consumer != wanted {
             self.hub.update(|s| s.consumer = wanted);
         }
-        let look = self.auto_frame(*lock(&self.hub.look));
+        let mut look = *lock(&self.hub.look);
+        let chosen = lock(&self.hub.chosen).clone();
+        look.fix_pixels = *look.repair(matches!(chosen, capture::Choice::Ptp { .. }));
+        if chosen != self.chosen {
+            self.chosen = chosen;
+            self.pipeline.new_camera();
+        }
+        let look = self.auto_frame(look);
+        let live = lock(&self.hub.status).live;
         self.manage_gpu(wanted, look);
+        let held = self.hub.hold(self.newest);
+        if !held {
+            self.behind = None;
+        }
+        if !self.hub.pictured() {
+            self.hub.want_photo.store(false, Ordering::Relaxed);
+        }
         if self.hub.hidden() {
             self.hide(wanted);
             return;
         }
-        let pace = active && self.pipeline.can_smooth(look);
+        if held {
+            self.freeze(look, wanted);
+            return;
+        }
+        // Until Frozen has a picture to hold, apps get none, or they'd get live video.
+        let wanted = wanted.filter(|_| !self.hub.frozen());
+        let active = wanted.is_some();
+        // A camera that stops for its own autofocus comes back within this. One that hangs doesn't,
+        // and repeating its last picture for longer would hide that.
+        let current = self.hub.is_current(self.newest);
+        let recent = self.decoded.is_some_and(|t| t.elapsed() < STALL);
+        let pace = active && look.smooth && current && recent;
         if pace != self.pacing {
             self.pacing = pace;
             self.pipeline.forget();
@@ -1455,6 +2268,8 @@ impl PipelineThread<'_> {
         let until = if self.pacing {
             self.pacer
                 .until_tick(self.shared.as_ref(), self.out.frame_ms)
+        } else if active && (live || current && recent) {
+            HIDDEN_EVERY
         } else {
             Duration::from_millis(200)
         };
@@ -1466,14 +2281,30 @@ impl PipelineThread<'_> {
         } else {
             until
         };
-        if let Some(frame) = take_mail(self.hub, wait, &mut self.jpeg, &mut self.format)
-            && !self.decode(look, wanted, frame)
-        {
-            return;
+        if let Some(frame) = take_mail(self.hub, wait, &mut self.jpeg, &mut self.format) {
+            if !self.decode(look, wanted, frame) {
+                return;
+            }
+        } else if active && !self.pacing && current && (recent || live && self.slow()) {
+            self.repeat(wanted);
         }
         if close {
             self.serve(wanted);
         }
+    }
+
+    /// Tells a new call from an app that stopped reading for a moment. That's counted from the
+    /// step that sees it stop, as a laptop that sleeps through a call wakes up in the same one.
+    fn follow_apps(&mut self, active: bool) {
+        let was = self.hub.consumer_active.swap(active, Ordering::Relaxed);
+        if active && !was && self.last_app.is_none_or(|t| t.elapsed() >= LINGER) {
+            self.hub.new_call();
+        }
+        if active || was {
+            self.last_app = Some(Instant::now());
+        }
+        let in_call = self.last_app.is_some_and(|t| t.elapsed() < LINGER);
+        self.hub.in_call.store(in_call, Ordering::Relaxed);
     }
 
     fn auto_frame(&mut self, mut look: Look) -> Look {
@@ -1482,7 +2313,7 @@ impl PipelineThread<'_> {
             return look;
         }
         look.zoom = look.zoom.max(autoframe::MIN_ZOOM);
-        let (pixels, width, _) = self.pipeline.frame();
+        let (pixels, width) = self.pipeline.frame();
         let size = (
             width,
             pixels.len().checked_div(width * 3).unwrap_or_default(),
@@ -1499,29 +2330,123 @@ impl PipelineThread<'_> {
         look
     }
 
-    fn hide(&mut self, wanted: Option<Format>) {
+    fn stop_pacing(&mut self) {
         if self.pacing {
             self.pacing = false;
             self.hub.update(|s| s.smoothing = false);
         }
+    }
+
+    /// Sends the last picture again, often enough that apps never think the camera stopped.
+    fn freeze(&mut self, look: Look, wanted: Option<Format>) {
+        self.stop_pacing();
+        if let Some(frame) = take_mail(self.hub, HIDDEN_EVERY, &mut self.jpeg, &mut self.format) {
+            // Focus and exposure finish out of sight, or they'd hunt once the picture is live.
+            let behind = self.behind.get_or_insert_with(Pipeline::default);
+            if behind.decode_frame(&self.jpeg, self.format, look).is_ok() {
+                measure(
+                    self.hub,
+                    behind,
+                    &mut self.faces,
+                    &mut self.greys,
+                    look,
+                    frame,
+                );
+                self.out.show_original(self.hub, behind);
+            }
+        }
+        // Drawing for nobody would build the GPU passes again each time `manage_gpu` frees them.
+        if self.hub.watched() {
+            self.repeat(wanted);
+        }
+        self.photo(wanted);
+    }
+
+    /// A snapshot camera can take seconds over each picture, and says itself when it's gone.
+    fn slow(&self) -> bool {
+        matches!(*lock(&self.hub.chosen), capture::Choice::Network(_))
+    }
+
+    /// Apps show a grey card once a feed goes quiet.
+    fn repeat(&mut self, wanted: Option<Format>) {
+        if self.pipeline.frame().0.is_empty() {
+            return;
+        }
+        self.out.emit(
+            self.hub,
+            &mut self.pipeline,
+            self.shared.as_ref(),
+            wanted,
+            Instant::now(),
+        );
+    }
+
+    /// Saves what apps get, or full HD when no app is asking for a size.
+    fn photo(&mut self, wanted: Option<Format>) {
+        if !self.hub.want_photo.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let f = wanted.unwrap_or(Format {
+            width: 1920,
+            height: 1080,
+            fourcc: shared::NV12,
+        });
+        let mut frame = vec![0; f.bytes()];
+        if let Err(e) = self.pipeline.render(f, &mut frame) {
+            self.hub.update(|s| s.photo = Some(Err(e)));
+            return;
+        }
+        // PNG takes longer than a frame lasts.
+        let hub = Arc::clone(self.hub);
+        let spawned = thread::Builder::new().name("photo".into()).spawn(move || {
+            crate::mta();
+            let saved = crate::photo::save(f, &frame);
+            hub.update(|s| s.photo = Some(saved));
+        });
+        if let Err(e) = spawned {
+            self.hub.update(|s| s.photo = Some(Err(e.to_string())));
+        }
+    }
+
+    fn hide(&mut self, wanted: Option<Format>) {
+        self.stop_pacing();
+        // The last picture isn't sent again when the camera is shown, only a new one.
+        self.decoded = None;
         take_mail(self.hub, HIDDEN_EVERY, &mut self.jpeg, &mut self.format);
         let (Some(shared), Some(f)) = (self.shared.as_ref(), wanted) else {
             return;
         };
-        if self.card.as_ref().is_none_or(|(at, _)| *at != f) {
-            self.card = Some((f, crate::ui::hidden_card(f)));
+        let cover = lock(&self.hub.cover).clone();
+        let same = |c: &Card| {
+            c.format == f && c.cover.as_ref().map(Arc::as_ptr) == cover.as_ref().map(Arc::as_ptr)
+        };
+        if !self.card.as_ref().is_some_and(same) {
+            let own = cover.as_ref().map(|c| c.frame(f));
+            if let Some(Err(e)) = &own {
+                log(&format!("can't show the hidden picture: {e}"));
+            }
+            let frame = own
+                .and_then(Result::ok)
+                .unwrap_or_else(|| crate::ui::hidden_card(f));
+            self.card = Some(Card {
+                format: f,
+                cover,
+                frame,
+            });
         }
-        if let Some((_, card)) = &self.card {
+        if let Some(card) = &self.card {
             self.out.frame_no += 1;
             shared.write(f, self.out.frame_no, |buf| {
-                buf.copy_from_slice(card);
+                buf.copy_from_slice(&card.frame);
                 true
             });
         }
     }
 
     fn open_shared(&mut self) {
-        if self.shared.is_some()
+        // The installed app's buffer is the same one, and a call could be reading it.
+        if cfg!(test)
+            || self.shared.is_some()
             || self
                 .last_open
                 .is_some_and(|t| t.elapsed() < Duration::from_millis(500))
@@ -1549,17 +2474,21 @@ impl PipelineThread<'_> {
         if watched {
             if !self.watching {
                 self.pipeline.prepare(wanted.unwrap_or(PREVIEW), look);
-                if let Some(p) = self.pipeline.gpu_problem().map(str::to_owned) {
-                    self.hub.update(|s| s.vsr_problem = Some(p));
-                }
             }
             self.last_watched = Instant::now();
-        } else if self.pipeline.on_gpu() && self.last_watched.elapsed() >= RELEASE_AFTER {
+        } else if self.pipeline.holding() && self.last_watched.elapsed() >= RELEASE_AFTER {
             self.pipeline.release();
             trim();
-            log("let go of the GPU after a quiet spell");
+            log("let go of the GPU and the held frames after a quiet spell");
         }
         self.watching = watched;
+        // A photo can break it too, not only what goes to apps, and another picture size can put
+        // it right.
+        let why = self.pipeline.gpu_problem();
+        if lock(&self.hub.status).vsr_problem.as_deref() != why {
+            let why = why.map(str::to_owned);
+            self.hub.update(|s| s.vsr_problem = why);
+        }
         if self.pipeline.builds() != self.builds {
             self.builds = self.pipeline.builds();
             self.trim_at = Some(Instant::now() + TRIM_AFTER_BUILD);
@@ -1579,47 +2508,19 @@ impl PipelineThread<'_> {
             return false;
         }
         self.out.settle(self.hub, DECODING);
-        let (pixels, width, rgb) = self.pipeline.frame();
+        (self.decoded, self.newest) = (Some(started), frame);
+        let (faces, greys) = (&mut self.faces, &mut self.greys);
+        let skin = measure(self.hub, &self.pipeline, faces, greys, look, frame);
         let want_cast = self.hub.want_cast.load(Ordering::Relaxed);
-        let want_sharpness = self.hub.want_sharpness.load(Ordering::Relaxed);
-        // In mixed light the face is what has to look right, so its skin goes before the room.
-        if want_cast || want_sharpness || look.auto_frame || look.fix_pixels {
-            self.faces.look(pixels, width, rgb);
-        }
-        let skin = if want_cast {
-            self.faces
-                .face()
-                .and_then(|f| self.greys.skin(pixels, width, rgb, f))
-        } else {
-            None
-        };
-        let face = self.faces.face().filter(|_| want_sharpness);
-        let measure = Measure {
-            frame,
-            level: exposure::brightness(pixels, width, rgb),
-            sharpness: focus::sharpness(pixels, width, rgb, face),
-            face_width: face.map(|f| f.w as f32),
-            // The room's greys alone, so a face moving around can't look like the light changing.
-            cast: if want_cast {
-                self.greys.cast(pixels, width, rgb)
-            } else {
-                None
-            },
-        };
-        *lock(&self.hub.measure) = measure;
         let balance = self.white(want_cast, skin);
         self.auto(balance);
         let adjust = *lock(&self.hub.adjust);
         let keep = self.hub.compare.load(Ordering::Relaxed)
             || self.hub.want_original.load(Ordering::Relaxed);
         self.pipeline.finish(balance, &adjust, keep);
+        self.photo(wanted);
         // Sent as each camera frame is decoded, since paced output repeats some.
-        if self.hub.preview_wanted.load(Ordering::Relaxed)
-            && (self.hub.compare.load(Ordering::Relaxed)
-                || self.hub.want_original.swap(false, Ordering::Relaxed))
-        {
-            self.out.send_still(self.hub, &self.pipeline);
-        }
+        self.out.show_original(self.hub, &self.pipeline);
         if self.pacing {
             self.pipeline.hold(self.seq);
             self.pacer.arrived(self.seq, started);
@@ -1667,23 +2568,23 @@ impl PipelineThread<'_> {
     }
 
     fn auto(&mut self, cast: Option<white::Cast>) {
-        if self.hub.want_auto.swap(false, Ordering::Relaxed) {
-            self.auto_asked = Some(Instant::now());
-        }
-        let Some(asked) = self.auto_asked else {
+        let Some(asked) = *lock(&self.hub.auto_asked) else {
             return;
         };
-        let (pixels, width, rgb) = self.pipeline.frame();
-        self.faces.look(pixels, width, rgb);
+        let (pixels, width) = self.pipeline.frame();
+        self.faces.look(pixels, width);
         let face = self.faces.face();
         if face.is_none() && asked.elapsed() < FACE_WAIT {
             return;
         }
-        self.auto_asked = None;
         let Some(picked) = self.pipeline.auto(cast, face) else {
+            self.hub.drop_auto();
             return;
         };
         let mut adjust = lock(&self.hub.adjust);
+        if lock(&self.hub.auto_asked).take().is_none() {
+            return;
+        }
         *adjust = crate::adjust::Adjust {
             clarity: adjust.clarity,
             fade: adjust.fade,
@@ -1717,8 +2618,10 @@ impl PipelineThread<'_> {
             );
             self.tally
                 .count(at, self.pacer.newest, self.pacer.missed(), started);
-            self.pacer.served = self.pacer.target;
+        } else {
+            self.repeat(wanted);
         }
+        self.pacer.served = self.pacer.target;
     }
 }
 
@@ -1794,7 +2697,14 @@ impl Output {
         }
     }
 
-    fn send_still(&mut self, hub: &Hub, pipeline: &Pipeline) {
+    /// Hands the window the camera's own picture, if it asked for one.
+    fn show_original(&mut self, hub: &Hub, pipeline: &Pipeline) {
+        if !hub.preview_wanted.load(Ordering::Relaxed)
+            || !(hub.compare.load(Ordering::Relaxed)
+                || hub.want_original.swap(false, Ordering::Relaxed))
+        {
+            return;
+        }
         let mut still = std::mem::take(&mut self.still);
         let size = pipeline.preview(&mut still);
         let mut p = lock(&hub.preview);
@@ -1927,12 +2837,25 @@ const BUFFER: f64 = 2.2;
 /// 3.8 to 4.4 ms apart in standard deviation, and 0.1 over 32 arrivals 1.6 to 1.7 ms, with the
 /// same delay and no repeats.
 const GAIN: f64 = 0.1;
+/// The pipeline holds 8 frames, and the pacer starts over past that.
+const MOST_BEHIND: f64 = 6.0;
 const RATE_OVER: usize = 32;
 const INTERVAL_100NS: i64 = 333_333;
 const COARSE_WAKE: Duration = Duration::from_millis(20);
 
+/// Longer than this between two frames, and the camera was away.
+const DROPOUT: Duration = Duration::from_secs(1);
+
 impl Pacer {
     fn arrived(&mut self, seq: u64, at: Instant) {
+        // A camera that dropped out and came back isn't a slower one.
+        if self
+            .arrivals
+            .back()
+            .is_some_and(|&b| at.saturating_duration_since(b) > DROPOUT)
+        {
+            self.arrivals.clear();
+        }
         self.arrivals.push_back(at);
         if self.arrivals.len() > RATE_OVER {
             self.arrivals.pop_front();
@@ -1987,7 +2910,10 @@ impl Pacer {
             _ => 28.0,
         };
         let level = newest - self.at;
-        let step = rate.clamp(5.0, 30.0) / 30.0 * (1.0 + GAIN * (level - BUFFER)).clamp(0.5, 1.5);
+        let speed = rate.clamp(5.0, 120.0) / 30.0;
+        // A fast camera's frames go by several at a time, so the same delay takes more of them.
+        let buffer = (BUFFER * speed.max(1.0)).min(MOST_BEHIND);
+        let step = speed * (1.0 + GAIN * (level - buffer)).clamp(0.5, 1.5);
         self.at = (self.at + step).min(newest);
         Some(self.at)
     }
@@ -2072,27 +2998,415 @@ mod bench;
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
     use std::time::Instant;
 
-    use super::{FocusState, Tally, load_lens, record, save_lens, steps_to};
+    use super::{
+        CameraThread, Command, FocusState, Hub, Pacer, PipelineThread, Tally, Why, as_started,
+        load_lens, lock, record, save_lens, steps_to,
+    };
     use crate::focus::{self, Search};
+    use crate::pipeline::Look;
+
+    #[test]
+    fn the_pacer_keeps_up_with_any_camera() {
+        for fps in [15.0, 28.0, 30.0, 50.0, 60.0, 90.0, 120.0] {
+            let begun = Instant::now();
+            let mut pacer = Pacer::default();
+            let (mut seq, mut last) = (0_u64, 0.0);
+            for tick in 1..600_u32 {
+                let now = f64::from(tick) / 30.0;
+                let due = (now * fps) as u64;
+                while seq <= due {
+                    let at = begun + std::time::Duration::from_secs_f64(seq as f64 / fps);
+                    pacer.arrived(seq, at);
+                    seq += 1;
+                }
+                let at = pacer.advance().unwrap();
+                if tick > 100 {
+                    let step: f64 = at - last;
+                    assert!(
+                        (step * 30.0 / fps - 1.0).abs() < 0.15,
+                        "{fps} fps moved {step}"
+                    );
+                    let behind = seq as f64 - 1.0 - at;
+                    assert!((0.0..7.0).contains(&behind), "{fps} fps is {behind} behind");
+                }
+                last = at;
+            }
+        }
+    }
+
+    #[test]
+    fn the_pacer_starts_over_after_a_dropout() {
+        let begun = Instant::now();
+        let mut pacer = Pacer::default();
+        let secs = std::time::Duration::from_secs_f64;
+        for seq in 0..60 {
+            pacer.arrived(seq, begun + secs(seq as f64 / 30.0));
+            pacer.advance();
+        }
+        for seq in 60..80 {
+            let before = pacer.at;
+            pacer.arrived(seq, begun + secs(4.0 + seq as f64 / 30.0));
+            let step = pacer.advance().unwrap() - before;
+            assert!((step - 1.0).abs() < 0.3, "moved {step} at {seq}");
+        }
+    }
+
+    #[test]
+    fn a_picture_from_an_earlier_call_is_not_current() {
+        let hub = Hub::new(Look::default());
+        let post = |n| hub.post(&mut vec![1], n, capture::Format::Jpeg);
+        assert!(!hub.is_current(0), "nothing has come yet");
+        hub.update(|s| s.live = true);
+        post(1);
+        assert!(hub.is_current(1));
+        hub.update(|s| s.fps = 30.0);
+        assert!(hub.is_current(1));
+        hub.update(|s| s.live = false);
+        assert!(hub.is_current(1), "an error in a call doesn't end it");
+        hub.new_call();
+        hub.update(|s| s.live = true);
+        assert!(!hub.is_current(1));
+        post(2);
+        assert!(hub.is_current(2));
+    }
+
+    /// Makes live view a second old.
+    fn settle(hub: &Hub) {
+        *lock(&hub.started) = Instant::now().checked_sub(super::FREEZE_AFTER);
+    }
+
+    #[test]
+    fn a_call_after_the_window_keeps_a_live_picture() {
+        let hub = Hub::new(Look::default());
+        hub.update(|s| s.live = true);
+        hub.post(&mut vec![1], 1, capture::Format::Jpeg);
+        hub.new_call();
+        assert!(hub.is_current(1), "a slow camera's next can take seconds");
+        hub.set_frozen(true);
+        hub.new_call();
+        assert!(!hub.is_current(1));
+    }
+
+    #[test]
+    fn a_call_goes_on_after_sleep() {
+        let hub = Hub::new(Look::default());
+        let mut p = PipelineThread::new(&hub, None);
+        let long_ago = || Instant::now().checked_sub(super::LINGER * 2);
+        let same_call = || hub.held.swap(true, Ordering::Relaxed);
+        same_call();
+        p.follow_apps(true);
+        assert!(!same_call(), "the first one");
+        p.last_app = long_ago();
+        p.follow_apps(true);
+        assert!(same_call(), "asleep between two reads");
+        p.last_app = long_ago();
+        p.follow_apps(false);
+        p.follow_apps(true);
+        assert!(same_call(), "asleep, then slow to read again");
+        p.follow_apps(false);
+        assert!(hub.in_call.load(Ordering::Relaxed), "only for a moment");
+        p.last_app = long_ago();
+        p.follow_apps(false);
+        assert!(!hub.in_call.load(Ordering::Relaxed));
+        p.follow_apps(true);
+        assert!(!same_call(), "really gone for a while");
+    }
+
+    #[test]
+    fn frozen_still_decodes_while_it_waits() {
+        let hub = Hub::new(Look::default());
+        let mut p = PipelineThread::new(&hub, None);
+        hub.set_frozen(true);
+        hub.update(|s| s.live = true);
+        let format = capture::Format::Raw {
+            pixels: capture::Pixels::Grey,
+            width: 64,
+            height: 32,
+            bt709: true,
+            full: true,
+        };
+        hub.post(&mut vec![90; 64 * 32], 1, format);
+        p.step();
+        assert_eq!(p.newest, 1, "still decoded, so there's one to hold");
+        assert!(!hub.held.load(Ordering::Relaxed));
+        assert!(!hub.pictured(), "apps get nothing yet");
+        settle(&hub);
+        p.step();
+        assert!(hub.held.load(Ordering::Relaxed) && hub.pictured());
+    }
+
+    #[test]
+    fn freezing_after_the_camera_dropped_out_keeps_its_picture() {
+        let hub = Hub::new(Look::default());
+        hub.update(|s| s.live = true);
+        hub.post(&mut vec![1], 1, capture::Format::Jpeg);
+        hub.update(|s| s.live = false);
+        hub.set_frozen(true);
+        assert!(hub.hold(1));
+        hub.consumer_active.store(true, Ordering::Relaxed);
+        hub.set_frozen(false);
+        assert!(hub.is_current(1), "a call goes on");
+        hub.set_frozen(true);
+        hub.consumer_active.store(false, Ordering::Relaxed);
+        hub.set_frozen(false);
+        assert!(!hub.is_current(1), "too old for the next call");
+    }
+
+    #[test]
+    fn frozen_waits_for_a_picture_from_this_call() {
+        let hub = Hub::new(Look::default());
+        let post = |n| hub.post(&mut vec![1], n, capture::Format::Jpeg);
+        hub.update(|s| s.live = true);
+        post(1);
+        hub.update(|s| s.live = false);
+        hub.new_call();
+        hub.set_frozen(true);
+        assert!(!hub.hold(1), "the last call's picture");
+        hub.ask_photo();
+        assert!(!hub.want_photo.load(Ordering::Relaxed));
+        hub.update(|s| s.live = true);
+        assert!(!hub.hold(1));
+        post(2);
+        assert!(!hub.hold(2), "the first pictures can be dark");
+        settle(&hub);
+        assert!(hub.hold(2));
+        hub.in_call.store(true, Ordering::Relaxed);
+        hub.update(|s| s.live = false);
+        hub.drop_frames();
+        assert!(hub.hold(2), "it stays once it has one");
+        hub.in_call.store(false, Ordering::Relaxed);
+        assert!(!hub.hold(2), "but not for nobody");
+        hub.update(|s| s.live = true);
+        post(3);
+        settle(&hub);
+        assert!(hub.hold(3));
+        hub.new_call();
+        assert!(!hub.hold(3), "and not into the next call");
+    }
+
+    #[test]
+    fn a_frozen_picture_stays_while_focus_goes_on() {
+        let hub = Hub::new(Look::default());
+        let mut p = PipelineThread::new(&hub, None);
+        let raw = |grey: u8| {
+            let format = capture::Format::Raw {
+                pixels: capture::Pixels::Nv12,
+                width: 64,
+                height: 32,
+                bt709: true,
+                full: true,
+            };
+            let mut frame = vec![grey; 64 * 32];
+            frame.extend([128; 64 * 16]);
+            (frame, format)
+        };
+        hub.update(|s| s.live = true);
+        let (mut frame, format) = raw(200);
+        hub.post(&mut frame, 1, format);
+        settle(&hub);
+        p.step();
+        hub.set_frozen(true);
+        let held = p.pipeline.frame().0.to_vec();
+        let (mut frame, format) = raw(50);
+        hub.post(&mut frame, 2, format);
+        hub.preview_wanted.store(true, Ordering::Relaxed);
+        hub.want_original.store(true, Ordering::Relaxed);
+        p.step();
+        let still = lock(&hub.preview).still.first().copied();
+        assert!(still.is_some_and(|v| v < 60), "the live picture, {still:?}");
+        assert_eq!(p.pipeline.frame().0, held);
+        assert_eq!(lock(&hub.measure).frame, 2);
+    }
+
+    /// A webcam that takes three tries to give a picture, at a smaller size than it said.
+    struct Slow(u32);
+
+    impl capture::Source for Slow {
+        fn model(&self) -> &'static str {
+            "Slow"
+        }
+
+        fn start(&mut self) -> capture::Result<()> {
+            Ok(())
+        }
+
+        fn frame(&mut self, out: &mut Vec<u8>) -> capture::Result<Option<capture::Format>> {
+            self.0 += 1;
+            *out = vec![1];
+            Ok((self.0 > 2).then_some(capture::Format::Jpeg))
+        }
+
+        fn controls(&mut self) -> Vec<capture::Control> {
+            vec![capture::Control {
+                id: 1,
+                name: "",
+                value: self.0.into(),
+                default: None,
+                range: capture::Range::List(Vec::new()),
+                auto: None,
+            }]
+        }
+
+        fn close(self: Box<Self>) -> capture::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// How many times its controls were read, and what it was told.
+    type Seen = std::sync::Arc<std::sync::Mutex<(u32, Vec<(u32, i64, bool)>)>>;
+
+    struct Told(Seen);
+
+    impl capture::Source for Told {
+        fn model(&self) -> &'static str {
+            "Told"
+        }
+
+        fn start(&mut self) -> capture::Result<()> {
+            Ok(())
+        }
+
+        fn frame(&mut self, _: &mut Vec<u8>) -> capture::Result<Option<capture::Format>> {
+            Ok(None)
+        }
+
+        fn controls(&mut self) -> Vec<capture::Control> {
+            lock(&self.0).0 += 1;
+            vec![capture::Control {
+                id: 2,
+                name: "",
+                value: 42,
+                default: None,
+                range: capture::Range::List(Vec::new()),
+                auto: Some(true),
+            }]
+        }
+
+        fn set(&mut self, id: u32, value: i64, auto: bool) -> capture::Result<()> {
+            lock(&self.0).1.push((id, value, auto));
+            Ok(())
+        }
+
+        fn close(self: Box<Self>) -> capture::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_dragged_control_is_only_read_back_once_it_stops() {
+        let hub = Hub::new(Look::default());
+        let (send, commands) = std::sync::mpsc::channel();
+        let mut camera = CameraThread::new(&hub, &commands, true);
+        let seen = Seen::default();
+        camera.other = Some(Box::new(Told(std::sync::Arc::clone(&seen))));
+        for value in 1..4 {
+            send.send(Command::Control(2, Some(value), false)).unwrap();
+            assert!(!camera.change_controls());
+        }
+        assert_eq!(lock(&seen).0, 0);
+        send.send(Command::Control(2, None, false)).unwrap();
+        camera.change_controls();
+        let dragged = [(2, 1, false), (2, 2, false), (2, 3, false), (2, 42, false)];
+        assert_eq!(*lock(&seen), (1, dragged.to_vec()));
+        assert_eq!(camera.unsaved, [(2, 42, false)]);
+        camera.unsaved.clear();
+        camera.changed = Instant::now().checked_sub(super::CONTROLS_SETTLE);
+        camera.change_controls();
+        assert_eq!((lock(&seen).0, camera.changed), (2, None));
+        assert_eq!(lock(&hub.status).controls.len(), 1);
+    }
+
+    #[test]
+    fn a_camera_is_live_from_its_first_picture() {
+        let hub = Hub::new(Look::default());
+        let (_send, commands) = std::sync::mpsc::channel();
+        let mut camera = CameraThread::new(&hub, &commands, true);
+        hub.update(|s| s.problem = Some("Close any menu open on it.".into()));
+        camera.other = Some(Box::new(Slow(0)));
+        camera.broke = true;
+        let now = || {
+            let s = lock(&hub.status).clone();
+            (
+                s.live,
+                s.problem.is_some(),
+                s.controls.first().map(|c| c.value),
+            )
+        };
+        camera.pass_other();
+        assert_eq!(now(), (false, true, Some(1)));
+        camera.pass_other();
+        assert_eq!(now(), (false, true, Some(1)));
+        camera.pass_other();
+        assert_eq!(now(), (true, false, Some(3)));
+    }
+
+    #[test]
+    fn resetting_puts_each_control_back() {
+        let control = |value, default, auto| capture::Control {
+            id: 9,
+            name: "",
+            value,
+            default,
+            range: capture::Range::List(Vec::new()),
+            auto,
+        };
+        for (c, back) in [
+            (control(0, Some(5), None), Some((9, 5, false))),
+            (control(5, Some(5), None), None),
+            (control(2, Some(5), Some(false)), Some((9, 2, true))),
+            (control(2, Some(5), Some(true)), None),
+            (control(7, None, None), None),
+        ] {
+            assert_eq!(as_started(&c), back);
+        }
+    }
 
     #[test]
     fn focusing_on_a_face_saves_the_spot() {
         let mut state = FocusState {
             lens: Some((42.0, 0)),
             search: Some(Search::new(focus::NUDGE)),
+            why: Why::Press,
             ..FocusState::default()
         };
-        state.end(focus::Report::Focused, 0.0);
+        state.end(focus::Report::Focused, 0.0, false);
         assert_eq!(load_lens(), Some(42.0));
+        // Routine Always Focus nudges track live without accumulating drift into focus.txt.
+        state.lens = Some((12.0, 0));
+        state.search = Some(Search::new(focus::NUDGE));
+        state.why = Why::Hold;
+        state.end(focus::Report::Focused, 0.0, false);
+        assert_eq!(load_lens(), Some(42.0));
+
         state.lens = Some((5.0, 0));
         for report in [focus::Report::NoFace, focus::Report::Flat] {
             state.search = Some(Search::new(focus::SEARCH));
-            state.end(report, 0.0);
+            state.why = Why::Press;
+            state.end(report, 0.0, false);
             assert_eq!(load_lens(), Some(42.0));
+            assert_eq!(
+                state.pending,
+                (report == focus::Report::NoFace).then_some(focus::SEARCH)
+            );
         }
         save_lens(None);
+
+        for (why, holding, waits) in [
+            (Why::Press, false, false),
+            (Why::Press, true, true),
+            (Why::Restore, false, true),
+        ] {
+            (state.why, state.faceless) = (why, 0);
+            state.end(focus::Report::NoFace, 0.0, false);
+            assert_eq!(state.waits(holding), waits, "{why:?}");
+        }
+        state.end(focus::Report::NoFace, 0.0, false);
+        assert!(state.waits(true));
+        state.end(focus::Report::NoFace, 0.0, false);
+        assert!(!state.waits(true), "the third lost face in a row ends it");
     }
 
     #[test]

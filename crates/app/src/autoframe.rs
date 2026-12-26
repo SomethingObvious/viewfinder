@@ -9,7 +9,7 @@ pub(crate) const MIN_ZOOM: u32 = 125;
 const DEAD_ZONE: f32 = 0.1;
 /// Per second. At 5 a move is 96% done after a second.
 const PACE: f32 = 5.0;
-/// Seconds, on top of the second the finder already keeps a face.
+/// Seconds, on top of the second and a half the finder already keeps a face.
 const HOLD: f32 = 1.5;
 
 /// Pan and framing from 0 to 1.

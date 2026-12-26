@@ -2,10 +2,11 @@
 
 use canon::wpd::{Wpd, device_ids, device_type, friendly_name};
 
+use crate::maker::{Body, Maker};
 use crate::nikon::Nikon;
 use crate::ptp::Transport;
 use crate::sony::Sony;
-use crate::{Choice, Error, Mta, Result, Source, Vendor};
+use crate::{Choice, Error, Mta, Network, Result, Source, Vendor};
 
 fn wpd_err(e: &windows_core::Error) -> Error {
     if canon::disconnected(e) {
@@ -35,7 +36,8 @@ impl Transport for Device {
     }
 }
 
-const WPD_CAMERA: u32 = 1;
+/// `WPD_DEVICE_TYPE_GENERIC`, `CAMERA`, and `VIDEO`, one of which every maker's driver gives.
+const CAMERAS: [u32; 3] = [0, 1, 4];
 
 fn bodies() -> Result<Vec<(String, Choice)>> {
     let _mta = Mta::enter()?;
@@ -44,8 +46,10 @@ fn bodies() -> Result<Vec<(String, Choice)>> {
         .into_iter()
         .filter_map(|id| {
             let vendor = Vendor::of(&id)?;
-            // Sony phones share the cameras' USB vendor id, but their drivers say they're phones.
-            if device_type(&id).is_some_and(|t| t != WPD_CAMERA) {
+            // Sony phones share the cameras' USB vendor id, but their drivers say they're phones. A
+            // music player can call itself generic like a camera does, and one too many in the list
+            // is better than a camera missing from it.
+            if device_type(&id).is_some_and(|t| !CAMERAS.contains(&t)) {
                 return None;
             }
             let model = friendly_name(&id).ok()?;
@@ -72,31 +76,56 @@ pub fn list() -> Vec<Choice> {
         .map(|b| b.1)
         .collect();
     all.extend(crate::mf::choices().unwrap_or_default());
+    all.extend(crate::dshow::choices().unwrap_or_default());
     all
+}
+
+fn open_video(choice: &Choice) -> Result<Box<dyn Source>> {
+    let webcams = crate::mf::choices();
+    let mut found = webcams.clone().unwrap_or_default();
+    let split = found.len();
+    found.extend(crate::dshow::choices().unwrap_or_default());
+    let Some((at, there)) = choice.find(&found).and_then(|i| Some((i, found.get(i)?))) else {
+        return Err(webcams.err().unwrap_or(Error::NotFound));
+    };
+    let opened: Box<dyn Source> = if at < split {
+        Box::new(crate::mf::open_choice(there)?)
+    } else {
+        Box::new(crate::dshow::open_choice(there)?)
+    };
+    crate::choice::note_opened(there, &found);
+    Ok(opened)
 }
 
 /// Opens the camera `choice` names and nothing else.
 /// # Errors
 /// Fails when the camera is missing, has no USB live view, or refuses.
 pub fn open(choice: &Choice) -> Result<Box<dyn Source>> {
-    let Choice::Ptp { vendor, model } = choice else {
-        return Ok(Box::new(crate::mf::open_choice(choice)?));
+    let vendor = match choice {
+        Choice::Video { .. } => return open_video(choice),
+        Choice::Network(address) => return Ok(Box::new(Network::open(address)?)),
+        Choice::Ptp { vendor, .. } => *vendor,
     };
-    if *vendor == Vendor::Canon && model.is_empty() {
-        return Ok(Box::new(canon::Camera::open()?));
-    }
     let mta = Mta::enter()?;
     let id = ptp_id(choice).ok_or(Error::NotFound)?;
-    if *vendor == Vendor::Canon {
-        return Ok(Box::new(canon::Camera::open_at(&id)?));
+    if vendor == Vendor::Canon {
+        match canon::Camera::open_at(&id) {
+            Err(e) if e.no_live_view() => {}
+            opened => return Ok(Box::new(opened?)),
+        }
     }
     let device = Device {
         wpd: Wpd::open(&id).map_err(|e| wpd_err(&e))?,
         _mta: mta,
     };
-    Ok(if *vendor == Vendor::Nikon {
-        Box::new(Nikon::open(device)?)
-    } else {
-        Box::new(Sony::open(device)?)
-    })
+    let maker = match vendor {
+        Vendor::Nikon => return Ok(Box::new(Nikon::open(device)?)),
+        Vendor::Sony => return Ok(Box::new(Sony::open(device)?)),
+        Vendor::Canon => Maker::PowerShot,
+        Vendor::Fuji => Maker::Fuji,
+        Vendor::Panasonic => Maker::Panasonic,
+        Vendor::Olympus => Maker::Olympus,
+        Vendor::Sigma => Maker::Sigma,
+    };
+    Ok(Box::new(Body::open(device, maker)?))
 }

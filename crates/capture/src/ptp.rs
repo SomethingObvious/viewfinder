@@ -1,4 +1,4 @@
-//! The PTP transport, codes and parsing the Nikon and Sony backends share.
+//! The PTP transport, codes, and parsing that the backends share.
 
 use crate::{Error, Result};
 
@@ -27,9 +27,11 @@ pub(crate) const OP_GET_DEVICE_PROP_VALUE: u16 = 0x1015;
 pub(crate) const OP_SET_DEVICE_PROP_VALUE: u16 = 0x1016;
 
 pub(crate) const RC_OK: u16 = 0x2001;
+pub(crate) const RC_OPERATION_NOT_SUPPORTED: u16 = 0x2005;
 pub(crate) const RC_INVALID_OBJECT_HANDLE: u16 = 0x2009;
 pub(crate) const RC_ACCESS_DENIED: u16 = 0x200F;
 pub(crate) const RC_DEVICE_BUSY: u16 = 0x2019;
+pub(crate) const RC_PROP_NOT_SUPPORTED: u16 = 0x200A;
 
 /// The parts of a PTP `DeviceInfo` dataset the backends use.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -40,6 +42,28 @@ pub struct DeviceInfo {
     pub props: Vec<u16>,
     /// The model string.
     pub model: String,
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs on the camera thread, where waiting for the body is fine"
+)]
+pub(crate) fn wait(ms: u64) {
+    if !cfg!(test) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+}
+
+/// Asks up to `tries` times, 50 ms apart, while the body says it's busy.
+pub(crate) fn patiently(tries: u32, mut ask: impl FnMut() -> Result<u16>) -> Result<u16> {
+    for _ in 1..tries {
+        let code = ask()?;
+        if code != RC_DEVICE_BUSY {
+            return Ok(code);
+        }
+        wait(50);
+    }
+    ask()
 }
 
 pub(crate) fn check(op: u16, code: u16) -> Result<()> {
@@ -155,6 +179,11 @@ fn segments_end(d: &[u8], start: usize) -> Option<usize> {
     None
 }
 
+/// Where the JPEG at the front of `d` ends, or `None` if some of it is still to come.
+pub(crate) fn jpeg_end(d: &[u8]) -> Option<usize> {
+    segments_end(d, 0)
+}
+
 /// The JPEG inside a live view reply, as gphoto's `save_jpeg_in_data_to_preview` finds it.
 #[must_use]
 pub fn find_jpeg(d: &[u8]) -> Option<&[u8]> {
@@ -225,6 +254,14 @@ pub(crate) mod tests {
 
         pub(crate) fn done(&self) -> bool {
             self.0.is_empty()
+        }
+    }
+
+    impl Drop for Script {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                assert!(self.0.is_empty(), "never sent {:X?}", self.0);
+            }
         }
     }
 

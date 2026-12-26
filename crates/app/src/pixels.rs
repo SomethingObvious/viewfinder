@@ -32,8 +32,7 @@ pub(crate) struct Repair {
 }
 
 impl Repair {
-    /// `luma_only` is for YCbCr, where only the first channel is brightness.
-    pub(crate) fn apply(&mut self, img: &mut [u8], width: usize, height: usize, luma_only: bool) {
+    pub(crate) fn apply(&mut self, img: &mut [u8], width: usize, height: usize) {
         if (width, height) != (self.width, self.height) {
             *self = Self {
                 width,
@@ -49,10 +48,10 @@ impl Repair {
         }
         self.frames += 1;
         if self.frames.is_multiple_of(SCAN_EVERY) {
-            self.scan(img, luma_only);
+            self.scan(img);
         }
         for &i in &self.list {
-            if fill_blob(img, width, i, luma_only) {
+            if fill_blob(img, width, i) {
                 continue;
             }
             let mut sum = [0u32; 3];
@@ -93,17 +92,15 @@ impl Repair {
         });
     }
 
-    fn scan(&mut self, img: &[u8], luma_only: bool) {
+    fn scan(&mut self, img: &[u8]) {
         let (w, h) = (self.width, self.height);
         self.brightness.clear();
-        self.brightness
-            .extend(img.as_chunks::<3>().0.iter().map(|p| {
-                if luma_only {
-                    u16::from(p[0]) * 3
-                } else {
-                    u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2])
-                }
-            }));
+        self.brightness.extend(
+            img.as_chunks::<3>()
+                .0
+                .iter()
+                .map(|p| u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2])),
+        );
         let level = &self.brightness;
         let mut changed = false;
         let inner = w - 2;
@@ -265,18 +262,13 @@ fn stands_out(level: &[u16], w: usize, i: usize, bright: bool) -> bool {
 
 /// Fills the blob around a stuck `i` from the ring around it. False when fewer than two of its
 /// neighbours belong with it, which the neighbour average handles better.
-fn fill_blob(img: &mut [u8], w: usize, i: usize, luma_only: bool) -> bool {
+fn fill_blob(img: &mut [u8], w: usize, i: usize) -> bool {
     if i < 2 * w + 2 || i % w < 2 || i % w + 2 >= w {
         return false;
     }
     let level = |img: &[u8], j: usize| -> i32 {
-        img.get(j * 3..j * 3 + 3).map_or(0, |p| {
-            if luma_only {
-                p.first().map_or(0, |&v| i32::from(v) * 3)
-            } else {
-                p.iter().map(|&v| i32::from(v)).sum()
-            }
-        })
+        img.get(j * 3..j * 3 + 3)
+            .map_or(0, |p| p.iter().map(|&v| i32::from(v)).sum())
     };
     let centre = level(img, i);
     let around = ring(i, w);
@@ -384,7 +376,7 @@ mod tests {
             for (x, y, v) in BLOB {
                 put(&mut img, x, y, [v; 3]);
             }
-            repair.apply(&mut img, W, H, false);
+            repair.apply(&mut img, W, H);
         }
         assert_eq!(repair.count(), 5);
         let near = |x: usize, y: usize| {
@@ -415,7 +407,7 @@ mod tests {
         for t in 0..60 {
             let mut img = scene(t);
             *img.get_mut((10 * W + 10) * 3).unwrap() = 255;
-            repair.apply(&mut img, W, H, false);
+            repair.apply(&mut img, W, H);
         }
         assert_eq!(repair.count(), 0);
     }

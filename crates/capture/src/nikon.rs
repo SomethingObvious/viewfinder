@@ -8,7 +8,7 @@ use crate::ptp::{
     DeviceInfo, OP_GET_DEVICE_INFO, OP_GET_DEVICE_PROP_VALUE, OP_SET_DEVICE_PROP_VALUE,
     RC_DEVICE_BUSY, RC_OK, Reader, Transport, check, find_jpeg, parse_device_info,
 };
-use crate::{Error, Format, Result, Source};
+use crate::{Control, Error, Format, Result, Source, props};
 
 const OP_CHANGE_CAMERA_MODE: u16 = 0x90C2;
 const OP_DEVICE_READY: u16 = 0x90C8;
@@ -23,6 +23,10 @@ const RC_INVALID_STATUS: u16 = 0xA004;
 const RC_NOT_LIVE_VIEW: u16 = 0xA00B;
 const RC_BULB_RELEASE_BUSY: u16 = 0xA200;
 const RC_SILENT_RELEASE_BUSY: u16 = 0xA201;
+
+const OP_GET_VENDOR_CODES: u16 = 0x9439;
+/// Asks that for properties.
+const VENDOR_PROPS: u32 = 0xD;
 
 const PROP_RECORDING_MEDIA: u16 = 0xD10B;
 const PROP_LIVE_VIEW_STATUS: u16 = 0xD1A2;
@@ -135,6 +139,14 @@ impl<T: Transport> Nikon<T> {
             && let Some(more) = (Reader { d: &buf }).u16_array()
         {
             info.props.extend(more);
+        }
+        // The Z9 and Z50 II have this instead, with codes of 32 bits.
+        if info.ops.contains(&OP_GET_VENDOR_CODES)
+            && t.read(OP_GET_VENDOR_CODES, &[VENDOR_PROPS], &mut buf)? == RC_OK
+        {
+            let codes = buf.as_chunks::<4>().0.iter().skip(1);
+            info.props
+                .extend(codes.filter_map(|&c| u16::try_from(u32::from_le_bytes(c)).ok()));
         }
         let name = if info.model.starts_with("Nikon") {
             info.model.clone()
@@ -279,6 +291,14 @@ impl<T: Transport + Send> Source for Nikon<T> {
             RC_DEVICE_BUSY | RC_INVALID_STATUS => Ok(None),
             code => check(OP_GET_LIVE_VIEW_IMG, code).map(|()| None),
         }
+    }
+
+    fn controls(&mut self) -> Vec<Control> {
+        props::controls(&mut self.t, &self.info.props, false)
+    }
+
+    fn set(&mut self, id: u32, value: i64, _auto: bool) -> Result<()> {
+        props::set(&mut self.t, id, value)
     }
 
     fn close(mut self: Box<Self>) -> Result<()> {

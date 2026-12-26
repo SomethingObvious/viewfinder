@@ -18,6 +18,7 @@ use crate::adjust::{self, Adjust};
 use crate::exposure;
 use crate::focus;
 use crate::general::{self, Close};
+use crate::hotkeys;
 use crate::pipeline::Look;
 use crate::worker::{Command, Hub, Status, lock};
 
@@ -26,6 +27,7 @@ const MODE_M: u32 = 3;
 const FOCUS_MF: u32 = 3;
 const WB_KELVIN: u32 = 9;
 
+mod camera;
 mod card;
 mod chrome;
 pub(crate) mod demo;
@@ -76,6 +78,12 @@ pub(crate) struct App {
     saved_look: Look,
     saved_exposure: exposure::Prefs,
     saved_adjust: Adjust,
+    /// Every preset's sliders. The one in use is brought up to date when another is picked.
+    presets: [Adjust; 3],
+    /// The network camera address being typed.
+    address: Option<String>,
+    /// The hotkey waiting for its new key.
+    picking: Option<usize>,
     /// Off in the demo, so trying its controls never touches the real saved settings.
     persist: bool,
     cameras: Option<Vec<capture::Choice>>,
@@ -114,6 +122,7 @@ impl App {
         let mut app = Self::with_context(&cc.egui_ctx, hub, commands, quitting, visible);
         app.cameras = Some(Vec::new());
         app.persist = true;
+        app.presets = [0, 1, 2].map(adjust::load);
         app.starts_with_windows = general::starts_with_windows(general::RUN_KEY);
         app.on_top = Some(app.saved_general.on_top);
         app.setup.card = crate::usage::nvidia().map(|c| c.name.clone());
@@ -151,6 +160,9 @@ impl App {
             saved_look,
             saved_exposure,
             saved_adjust,
+            presets: [Adjust::default(); 3],
+            address: None,
+            picking: None,
             persist: false,
             cameras: None,
             listed: None,
@@ -209,6 +221,10 @@ impl App {
         }
         self.list_cameras(&ctx);
         let status = lock(&self.hub.status).clone();
+        if !status.live && !self.hub.pictured() {
+            // The next camera's first picture can take a while, and this isn't it.
+            (self.texture, self.still) = (None, None);
+        }
         let mut look = *lock(&self.hub.look);
 
         self.switcher(ui, &status, &mut look);
@@ -228,7 +244,7 @@ impl App {
         }
         let adjust = *lock(&self.hub.adjust);
         if adjust != self.saved_adjust {
-            adjust::save(adjust);
+            adjust::save(self.saved_general.preset, adjust);
             self.saved_adjust = adjust;
         }
         let general = *lock(&self.hub.general);
@@ -261,64 +277,6 @@ impl App {
             ctx.request_repaint();
         });
         self.listing = Some(rx);
-    }
-
-    fn camera_row(&self, ui: &mut Ui, status: &Status) {
-        let chosen = lock(&self.hub.chosen).clone();
-        let cameras = self.cameras.as_deref().unwrap_or_default();
-        let at = chosen.find(cameras);
-        let shown = at
-            .and_then(|i| cameras.get(i))
-            .map(|c| c.label().to_owned())
-            .or_else(|| status.camera.clone())
-            .unwrap_or_else(|| format!("{} (Not Connected)", chosen.label()));
-        let mut picked = None;
-        row(ui, "Camera", |ui| {
-            let r = egui::ComboBox::from_id_salt("Camera")
-                .width(210.0)
-                .truncate()
-                .icon(chevron)
-                .selected_text(&shown)
-                .show_ui(ui, |ui| {
-                    menu(ui);
-                    if at.is_none() {
-                        ui.add(egui::Button::selectable(true, &shown));
-                    }
-                    for (i, c) in cameras.iter().enumerate() {
-                        if ui.selectable_label(at == Some(i), c.label()).clicked() && at != Some(i)
-                        {
-                            picked = Some(c.clone());
-                        }
-                    }
-                })
-                .response;
-            edge(ui, &r);
-            r
-        });
-        if let Some(c) = picked {
-            if self.persist {
-                crate::selection::save(&c);
-            }
-            *lock(&self.hub.chosen) = c;
-            self.send(Command::Retry);
-        }
-    }
-
-    fn hide_row(&self, ui: &mut Ui, status: &Status) {
-        let mut hidden = status.hidden;
-        row(ui, "Hide Camera", |ui| {
-            segmented(ui, &mut hidden, &[(false, "Off"), (true, "On")])
-        });
-        if hidden != status.hidden {
-            self.hub.set_hidden(hidden);
-        }
-        if hidden {
-            note(
-                ui,
-                "Apps get a dark card saying the camera is hidden, and live view is off so the camera cools. Viewfinder always starts with the camera shown.",
-                FAINT,
-            );
-        }
     }
 
     fn top_bar(ui: &Ui, bar: Rect, column: f32, status: &Status) {
@@ -411,6 +369,10 @@ impl App {
     }
 
     fn exposure_section(&self, ui: &mut Ui, status: &Status) {
+        self.webcam_section(ui, status);
+        if !self.on_canon(status) {
+            return;
+        }
         if let Some(mode) = status.mode
             && !values::is_creative_mode(mode)
         {
@@ -459,8 +421,9 @@ impl App {
         }
     }
 
-    fn adjust_section(&self, ui: &mut Ui, status: &Status, look: &Look) {
+    fn adjust_section(&mut self, ui: &mut Ui, status: &Status) {
         section(ui, "Adjust");
+        self.preset_row(ui);
         let before = *lock(&self.hub.adjust);
         let mut adjust = before;
         for (&(name, hint, lo, hi), value) in adjust::SLIDERS.iter().zip(adjust.sliders()) {
@@ -470,32 +433,64 @@ impl App {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
             let auto = ui
-                .add_enabled_ui(status.live, |ui| primary(ui, "Auto"))
+                .add_enabled_ui(status.live && !status.frozen && !status.hidden, |ui| {
+                    primary(ui, "Auto")
+                })
                 .inner;
             if auto
                 .on_hover_text("Sets the sliders once from the picture in view")
                 .clicked()
             {
-                self.hub.want_auto.store(true, Ordering::Relaxed);
+                self.hub.ask_auto();
             }
             if push_key(ui, "Reset", "Reset", false, false, None).clicked() {
+                self.hub.drop_auto();
                 adjust = Adjust::default();
             }
         });
         if adjust != before {
             *lock(&self.hub.adjust) = adjust;
         }
-        let gpu = status.vsr_available && status.vsr_problem.is_none() && look.vsr_quality > 0;
-        let text = if gpu {
-            "Auto looks at one frame, favouring your face, and leaves the sliders for you to fine tune. Vignette, Clarity and Fade stay as you set them."
-        } else {
-            "The Canon's picture is only adjusted with Super Resolution on."
-        };
         ui.add_space(2.0);
-        note(ui, text, if gpu { FAINT } else { WARN });
+        note(
+            ui,
+            "Auto looks at one frame, favouring your face, and leaves the sliders for you to fine tune. Vignette, Clarity, and Fade stay as you set them.",
+            FAINT,
+        );
+    }
+
+    /// Each preset keeps its own sliders, so there's nothing to save.
+    fn preset_row(&mut self, ui: &mut Ui) {
+        let before = lock(&self.hub.general).preset;
+        let mut preset = before;
+        row(ui, "Preset", |ui| {
+            segmented(
+                ui,
+                &mut preset,
+                &[(0, "Preset 1"), (1, "Preset 2"), (2, "Preset 3")],
+            )
+        });
+        if preset == before {
+            return;
+        }
+        let mut adjust = lock(&self.hub.adjust);
+        if let Some(old) = self.presets.get_mut(before) {
+            *old = *adjust;
+        }
+        if self.persist {
+            adjust::save(before, *adjust);
+        }
+        *adjust = self.presets.get(preset).copied().unwrap_or_default();
+        self.hub.drop_auto();
+        self.saved_adjust = *adjust;
+        drop(adjust);
+        lock(&self.hub.general).preset = preset;
     }
 
     fn colour_and_focus(&self, ui: &mut Ui, status: &Status) {
+        if !self.on_canon(status) {
+            return;
+        }
         section(ui, "Colour");
         let mut prefs = *lock(&self.hub.exposure);
         row(ui, "Steady White Balance", |ui| {
@@ -547,20 +542,24 @@ impl App {
                 });
             }
         }
-        row(ui, "Remember Focus", |ui| {
-            segmented(
-                ui,
-                &mut prefs.remember_focus,
-                &[(false, "Off"), (true, "On")],
-            )
-        });
+        // The camera's own autofocus leaves the lens where Viewfinder can't tell.
+        let by_camera = prefs.autofocus && prefs.camera_af;
+        if !by_camera {
+            row(ui, "Remember Focus", |ui| {
+                segmented(
+                    ui,
+                    &mut prefs.remember_focus,
+                    &[(false, "Off"), (true, "On")],
+                )
+            });
+        }
         *lock(&self.hub.exposure) = prefs;
         if !manual {
             note(ui, focus_note(&prefs), FAINT);
-            if prefs.remember_focus {
+            if prefs.remember_focus && !by_camera {
                 note(
                     ui,
-                    "When the camera comes back on, the lens goes back to where it last focused. It takes a few seconds.",
+                    "When the camera comes back on, the lens goes back to where Autofocus or the arrows last left it. It takes a few seconds.",
                     FAINT,
                 );
             }
@@ -661,10 +660,8 @@ impl App {
                 fader(ui, &mut look.sharpen, 0.0..=1.5)
             });
         }
-        if gpu {
-            smooth_note(ui, look);
-        }
-        if look.fix_pixels {
+        smooth_note(ui, look);
+        if *look.repair(self.on_body()) {
             let text = match status.stuck {
                 0 => "Hot Pixel Repair hasn't found any stuck pixels yet. It needs a few seconds of live view.".to_owned(),
                 1 => "Hot Pixel Repair is filling 1 stuck pixel.".to_owned(),
@@ -719,12 +716,21 @@ impl App {
         row(ui, "Mirror", |ui| {
             segmented(ui, &mut look.mirror, &[(false, "Off"), (true, "On")])
         });
-        row(ui, "Upside Down", |ui| {
-            segmented(ui, &mut look.upside_down, &[(false, "Off"), (true, "On")])
+        row(ui, "Rotate", |ui| {
+            segmented(
+                ui,
+                &mut look.quarters,
+                &[
+                    (0, "Off"),
+                    (1, "90\u{b0}"),
+                    (2, "180\u{b0}"),
+                    (3, "270\u{b0}"),
+                ],
+            )
         });
         note(
             ui,
-            "Mirror flips what apps get left to right, for apps that show you un-mirrored. Upside Down turns it over for a camera clamped upside down. Preview stays as the camera sees it.",
+            "Mirror flips the picture left to right, for apps that show you un-mirrored. Rotate turns it clockwise, for a camera on its side or clamped upside down.",
             FAINT,
         );
         let mut prefs = *lock(&self.hub.general);
@@ -735,7 +741,7 @@ impl App {
         *lock(&self.hub.general) = prefs;
     }
 
-    fn general_section(&mut self, ui: &mut Ui, look: &mut Look) {
+    fn general_section(&mut self, ui: &mut Ui, status: &Status, look: &mut Look) {
         section(ui, "General");
         let mut prefs = *lock(&self.hub.general);
         row(ui, "Pause After", |ui| {
@@ -790,11 +796,8 @@ impl App {
             "A tray notification when the camera's battery is down to 25%, and again when it's almost empty.",
             FAINT,
         );
-        note(
-            ui,
-            "Ctrl+Alt+H hides or shows the camera and Ctrl+Alt+F runs Autofocus, even while another app is in front.",
-            FAINT,
-        );
+        self.cover_row(ui, status);
+        self.key_rows(ui, status);
         let mut open = false;
         row(ui, "Setup", |ui| {
             let r = push_key(ui, "Open Setup", "Open", false, false, None);
@@ -817,7 +820,7 @@ impl App {
         };
         note(
             ui,
-            "Puts the picture, camera and general settings back as they started. The camera choice, Start with Windows and the window's place stay as they are.",
+            "Puts the picture, camera, general, and key settings back as they started. The camera choice, Start with Windows, and the window's place stay as they are.",
             FAINT,
         );
         ui.add_space(6.0);
@@ -839,7 +842,18 @@ impl App {
             self.reset_armed = None;
             *look = Look::default();
             *lock(&self.hub.exposure) = exposure::Prefs::default();
+            self.hub.drop_auto();
             *lock(&self.hub.adjust) = Adjust::default();
+            self.presets = [Adjust::default(); 3];
+            *lock(&self.hub.keys) = hotkeys::defaults();
+            crate::cover::clear(&self.hub, self.persist);
+            if self.persist {
+                (0..3).for_each(|preset| adjust::save(preset, Adjust::default()));
+                hotkeys::save(&hotkeys::defaults());
+                crate::selection::reset_controls();
+            }
+            self.send(Command::ResetControls);
+            hotkeys::changed(false);
             let mut prefs = lock(&self.hub.general);
             *prefs = general::Prefs {
                 window: prefs.window,
@@ -972,6 +986,13 @@ impl App {
     }
 
     fn follow_prefs(&mut self, ctx: &Context, frame: &eframe::Frame) {
+        // The hotkeys are let go of while one is picked, so leaving the window takes them back.
+        // Only `raw` keeps up while the window is minimized.
+        let away = self.setup.open || !ctx.input(|i| i.raw.focused);
+        if self.picking.is_some() && away {
+            self.picking = None;
+            hotkeys::changed(false);
+        }
         let prefs = *lock(&self.hub.general);
         if self.on_top != Some(prefs.on_top) {
             self.on_top = Some(prefs.on_top);
@@ -1092,21 +1113,12 @@ fn zoom_rows(ui: &mut Ui, look: &mut Look) {
 }
 
 fn smooth_note(ui: &mut Ui, look: &Look) {
-    let (text, colour) = match (look.smooth, look.vsr_quality > 0) {
-        (true, false) => ("Smooth Motion needs Super Resolution on.".to_owned(), WARN),
-        (true, true) => (
-            "Smooth Motion is on. Apps get an even 30 fps, and when the camera misses a frame, the last one shows again. It adds about 70 ms of delay."
-                .to_owned(),
-            FAINT,
-        ),
-        (false, _) => (
-            "Smooth Motion is off. Apps get each camera frame as it's ready, which comes out at about 22 different frames a second."
-                .to_owned(),
-            FAINT,
-        ),
+    let text = if look.smooth {
+        "Smooth Motion is on. Apps get an even 30 fps, and when the camera misses a frame, the last one shows again. It adds about 70 ms of delay, or a little over two camera frames below 30 fps."
+    } else {
+        "Smooth Motion is off. Apps get each camera frame as it's ready, so motion can look uneven."
     };
-    ui.add_space(4.0);
-    note(ui, text, colour);
+    note(ui, text, FAINT);
 }
 
 const fn focus_note(prefs: &exposure::Prefs) -> &'static str {
@@ -1511,9 +1523,23 @@ fn row(ui: &mut Ui, name: &str, control: impl FnOnce(&mut Ui) -> Response) {
         ui.set_min_height(38.0);
         let label = ui.label(RichText::new(name).color(DIM));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            control(ui).labelled_by(label.id)
+            let r = control(ui);
+            // A button's own name says what it does, and a label would take its place.
+            let button = ui
+                .ctx()
+                .accesskit_node_builder(r.id, |n| n.role() == Role::Button);
+            if button == Some(true) {
+                r
+            } else {
+                r.labelled_by(label.id)
+            }
         });
     });
+}
+
+fn key_width(ui: &Ui, shown: &str) -> f32 {
+    let words = ui.fonts_mut(|f| f.layout_job(finish::label_job(shown, LABEL, INK)));
+    words.size().x + 26.0
 }
 
 /// `shown` may be shorter than `text`, the name a screen reader gets.
@@ -1525,9 +1551,8 @@ fn push_key(
     strong: bool,
     shortcut: Option<&str>,
 ) -> Response {
-    let words = ui.fonts_mut(|f| f.layout_job(finish::label_job(shown, LABEL, INK)));
     let cap = if shortcut.is_some() { 28.0 } else { 0.0 };
-    let size = Vec2::new(words.size().x + 26.0 + cap, 32.0);
+    let size = Vec2::new(key_width(ui, shown) + cap, 32.0);
     let (rect, r) = ui.allocate_exact_size(size, Sense::click());
     r.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), text));
     let hot = r.hovered() || r.has_focus();
@@ -1667,7 +1692,12 @@ fn segment(p: &egui::Painter, r: &Response, key: Rect, text: &str, chosen: bool,
     );
 }
 
-fn choice(ui: &mut Ui, id: &str, value: &mut u32, options: &[(u32, &str)]) -> Response {
+fn choice<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    id: &str,
+    value: &mut T,
+    options: &[(T, &str)],
+) -> Response {
     let shown = options
         .iter()
         .find(|o| o.0 == *value)
@@ -1712,6 +1742,12 @@ fn edge(ui: &Ui, r: &Response) {
 }
 
 fn fader(ui: &mut Ui, value: &mut f32, range: RangeInclusive<f32>) -> Response {
+    stepped(ui, value, range, 0.0)
+}
+
+/// A fader that moves by `step`, or freely when that's 0. A value between steps stays as it is
+/// until someone moves it.
+fn stepped(ui: &mut Ui, value: &mut f32, range: RangeInclusive<f32>, step: f64) -> Response {
     // How far egui keeps the handle's centre from the ends, as a share of its height.
     const INSET: f32 = 0.12;
     let r = ui
@@ -1728,6 +1764,8 @@ fn fader(ui: &mut Ui, value: &mut f32, range: RangeInclusive<f32>) -> Response {
             ui.add(
                 egui::Slider::new(value, range.clone())
                     .show_value(false)
+                    .step_by(step)
+                    .clamping(egui::SliderClamping::Edits)
                     .handle_shape(egui::style::HandleShape::Rect {
                         aspect_ratio: INSET,
                     }),
@@ -2127,6 +2165,18 @@ mod tests {
                 harness.state_mut().setup.open = true;
             }
             "setup-ready" => harness.state_mut().setup.open = true,
+            "network" => {
+                *lock(&hub.chosen) = capture::Choice::Network(
+                    capture::Address::parse("rtsp://192.168.1.20/live").expect("an address"),
+                );
+                let mut s = lock(&hub.status);
+                s.camera = Some("Network Camera".into());
+                s.settings.clear();
+                (s.battery, s.mode, s.frozen) = (None, None, true);
+                s.photo = Some(Ok(()));
+                drop(s);
+                harness.state_mut().address = Some("rtsp://name:a/b@cam/live".into());
+            }
             _ => {}
         }
         harness.run();
@@ -2149,6 +2199,7 @@ mod tests {
             "hidden",
             "setup",
             "setup-ready",
+            "network",
         ] {
             for (size, suffix) in [(Vec2::new(1180.0, 660.0), ""), (MIN_SIZE, "-small")] {
                 shots.push((format!("{state}{suffix}"), state, size, 1.75));
@@ -2246,7 +2297,6 @@ mod tests {
     #[test]
     fn keyboard_reaches_everything_in_order() {
         let mut harness = harness(demo::hub(), Vec2::new(1180.0, 660.0), 1.75, false);
-        harness.run();
         let mut order: Vec<String> = Vec::new();
         for _ in 0..80 {
             harness.key_press(Key::Tab);
@@ -2274,7 +2324,8 @@ mod tests {
             "Super Res: High",
             "Smooth: Ready",
             "Camera",
-            "Off",
+            "Live",
+            "Take Photo",
             "Noise Reduction",
             "Super Resolution",
             "Detail",
@@ -2289,6 +2340,7 @@ mod tests {
             "Aperture",
             "Exposure",
         ];
+        expected.push("Preset 1");
         expected.extend(adjust::SLIDERS.map(|(name, ..)| name));
         expected.extend([
             "Auto",
@@ -2312,13 +2364,156 @@ mod tests {
             "Hide to Tray",
             "Off",
             "On",
-            "Setup",
+            "Choose Hidden Picture",
+            "Hide Camera Key: Ctrl+Alt+H",
+            "Autofocus Key: Ctrl+Alt+F",
+            "Freeze Key: Not Set",
+            "Take Photo Key: Not Set",
+            "Open Setup",
             "Reset All Settings",
             "Minimize",
             "Maximize",
             "Close",
         ]);
         assert_eq!(order, expected);
+    }
+
+    /// Focuses the control called `name` as a person tabbing to it would, and presses Enter.
+    fn press(harness: &mut Harness<'_, App>, name: &str) {
+        for _ in 0..80 {
+            if focused(harness).as_deref() == Some(name) {
+                break;
+            }
+            harness.key_press(Key::Tab);
+            harness.run();
+        }
+        assert_eq!(focused(harness).as_deref(), Some(name));
+        harness.key_press(Key::Enter);
+        harness.run();
+    }
+
+    #[test]
+    fn remove_comes_after_choose() {
+        let hub = demo::hub();
+        hub.update(|s| s.cover_problem = Some("Broken.".into()));
+        let mut harness = harness(hub, Vec2::new(1180.0, 660.0), 1.75, false);
+        for _ in 0..80 {
+            harness.key_press(Key::Tab);
+            harness.run();
+            if focused(&harness).as_deref() == Some("Choose Hidden Picture") {
+                break;
+            }
+        }
+        let left = |harness: &Harness<'_, App>| {
+            let all = harness.root().children_recursive();
+            let mut focused = all.filter(egui_kittest::Node::is_focused);
+            focused.next().map(|n| n.rect().left())
+        };
+        let choose = left(&harness);
+        harness.key_press(Key::Tab);
+        harness.run();
+        assert_eq!(focused(&harness).as_deref(), Some("Remove Hidden Picture"));
+        assert!(choose.is_some() && choose < left(&harness));
+    }
+
+    #[test]
+    fn a_hotkey_changes_clears_and_is_kept_on_escape() {
+        let hub = demo::hub();
+        let mut harness = harness(hub.clone(), Vec2::new(1180.0, 660.0), 1.75, false);
+        harness.run();
+        press(&mut harness, "Freeze Key: Not Set");
+        assert_eq!(focused(&harness).as_deref(), Some("Freeze Key: Press Keys"));
+        harness.key_press(Key::F9);
+        harness.run();
+        let label = |hub: &Hub| {
+            let key = *lock(&hub.keys).get(2).expect("the freeze key");
+            key.map(hotkeys::Chord::label)
+        };
+        assert_eq!(label(&hub).as_deref(), Some("F9"));
+        press(&mut harness, "Freeze Key: F9");
+        harness.key_press(Key::Escape);
+        harness.run();
+        assert_eq!(label(&hub).as_deref(), Some("F9"), "Escape keeps it");
+        press(&mut harness, "Freeze Key: F9");
+        harness.key_press(Key::Backspace);
+        harness.run();
+        assert_eq!(label(&hub), None);
+        press(&mut harness, "Freeze Key: Not Set");
+        harness.key_press(Key::Tab);
+        harness.run();
+        harness.key_press(Key::F9);
+        harness.run();
+        assert_eq!(label(&hub), None, "moving on ends the wait");
+        press(&mut harness, "Freeze Key: Not Set");
+        let at = Pos2::new(300.0, 20.0);
+        for pressed in [true, false] {
+            harness.input_mut().events.extend([
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ]);
+            harness.run();
+        }
+        harness.key_press(Key::F9);
+        harness.run();
+        assert_eq!(label(&hub), None, "so does a click somewhere else");
+    }
+
+    #[test]
+    fn each_preset_keeps_its_own_sliders() {
+        let hub = demo::hub();
+        let mut harness = harness(hub.clone(), Vec2::new(1180.0, 660.0), 1.75, false);
+        lock(&hub.adjust).contrast = 0.5;
+        harness.run();
+        while focused(&harness).as_deref() != Some("Preset 1") {
+            harness.key_press(Key::Tab);
+            harness.run();
+        }
+        harness.key_press(Key::ArrowRight);
+        harness.run();
+        assert_eq!(lock(&hub.general).preset, 1);
+        assert_eq!(*lock(&hub.adjust), Adjust::default());
+        harness.key_press(Key::ArrowLeft);
+        harness.run();
+        assert_eq!(lock(&hub.adjust).contrast.to_bits(), 0.5f32.to_bits());
+    }
+
+    #[test]
+    fn arrow_keys_move_a_camera_slider_both_ways() {
+        let hub = demo::hub();
+        lock(&hub.status).controls = vec![capture::Control {
+            id: 9,
+            name: "Focus Distance",
+            value: -6,
+            default: Some(-13),
+            range: capture::Range::Span {
+                min: -13,
+                max: 0,
+                step: 5,
+            },
+            auto: None,
+        }];
+        let value = |hub: &Hub| lock(&hub.status).controls.first().map(|c| c.value);
+        let mut harness = harness(hub.clone(), Vec2::new(1180.0, 660.0), 1.75, false);
+        harness.run();
+        assert_eq!(value(&hub), Some(-6), "showing it changes nothing");
+        for _ in 0..80 {
+            if focused(&harness).as_deref() == Some("Focus Distance") {
+                break;
+            }
+            harness.key_press(Key::Tab);
+            harness.run();
+        }
+        harness.key_press(Key::ArrowLeft);
+        harness.run();
+        assert_eq!(value(&hub), Some(-13));
+        harness.key_press(Key::ArrowRight);
+        harness.run();
+        assert_eq!(value(&hub), Some(-8));
     }
 
     #[test]
@@ -2368,7 +2563,7 @@ mod tests {
                 .any(|n| n.starts_with("Battery") || n.starts_with("Camera: EOS")),
             "empty readouts are left out"
         );
-        assert!(all.iter().any(|n| n == "Camera: Not Found"));
+        assert!(all.iter().any(|n| n == "Camera: Not Connected"));
         set_state("hidden", &hub, &mut harness);
         let all = names(&harness);
         for want in [
@@ -2387,12 +2582,7 @@ mod tests {
         let hub = demo::hub();
         let mut harness = harness(hub.clone(), Vec2::new(1180.0, 660.0), 1.75, false);
         harness.run();
-        while focused(&harness).as_deref() != Some("Setup") {
-            harness.key_press(Key::Tab);
-            harness.run();
-        }
-        harness.key_press(Key::Enter);
-        harness.run();
+        press(&mut harness, "Open Setup");
         assert!(harness.state().setup.open);
         let all = names(&harness);
         for want in [
@@ -2423,12 +2613,7 @@ mod tests {
                 "Install", "Download", "Done", "Minimize", "Maximize", "Close"
             ]
         );
-        while focused(&harness).as_deref() != Some("Done") {
-            harness.key_press(Key::Tab);
-            harness.run();
-        }
-        harness.key_press(Key::Enter);
-        harness.run();
+        press(&mut harness, "Done");
         assert!(!harness.state().setup.open);
     }
 
